@@ -86,10 +86,17 @@ export class AdaptiveVadEngine implements SpeechDetector {
     this.lastFrameAt = now;
 
     if (this.state === "calibrating") {
-      if (frame.playbackActive || now < frame.suppressStartsUntil) {
+      // Some devices supply zero-filled frames when muted. Never start
+      // or finish calibration on digital silence, even after a single spike.
+      const silentBoundary = rms === 0 && (
+        this.calibrationSamples.length === 0 ||
+        now - this.calibrationStartedAt >= this.config.calibrationMs
+      );
+      if (frame.playbackActive || now < frame.suppressStartsUntil || silentBoundary) {
         this.calibrationStartedAt = now;
         this.calibrationSamples = [];
       } else {
+        if (this.calibrationSamples.length === 0) this.calibrationStartedAt = now;
         this.calibrationSamples.push(rms);
         if (this.calibrationSamples.length > 240) {
           this.calibrationSamples.shift();

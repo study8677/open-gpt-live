@@ -107,7 +107,9 @@ Realtime STT expects PCM16, mono, 24 kHz input. It is an explicit opt-in because
 
 `NEXT_PUBLIC_GATEWAY_WS_URL` defaults to `ws://localhost:8787`. Production pages served over HTTPS must use a `wss://` URL.
 
-Live Mode calibrates the room for one second, then derives separate speech and silence thresholds from an idle-only moving noise floor. The noise floor is frozen while a turn is active, so the user's voice cannot teach the detector that speech is background noise. Set `NEXT_PUBLIC_VAD_ADAPTIVE_ENABLED=false` to use the original fixed thresholds.
+Live Mode calibrates the room for one second after the first nonzero input, then derives separate speech and silence thresholds from an idle-only moving noise floor. The noise floor is frozen while a turn is active, so the user's voice cannot teach the detector that speech is background noise. Set `NEXT_PUBLIC_VAD_ADAPTIVE_ENABLED=false` to use the original fixed thresholds.
+
+If adaptive calibration receives no nonzero frames for four seconds, Live Mode releases the microphone and offers **Retry microphone** or **Use text**. Check the selected input device, mute switch, input gain and noise suppression. A longer configured calibration can still finish while the input has a signal. The timeout does not apply to pauses after calibration.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

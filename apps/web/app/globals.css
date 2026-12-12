@@ -235,6 +235,25 @@ button:disabled {
   padding: 10px 12px;
 }
 
+.micRecovery {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.micRecovery span {
+  flex: 1 1 300px;
+}
+
+.micRecovery button {
+  background: #fff;
+  border: 1px solid #e1b4b4;
+  border-radius: 6px;
+  color: #8a1f1f;
+  padding: 8px 12px;
+}
+
 .playbackButton {
   align-self: flex-start;
   background: #191919;

@@ -138,6 +138,9 @@ const vadConfig = resolveVadConfig({
 const recorderTimesliceMs = 250;
 const reconnectBaseDelayMs = 500;
 const reconnectMaximumDelayMs = 8_000;
+const noSignalTimeoutMs = 4_000;
+const noSignalMessage =
+  "No microphone signal. Live Mode stopped. Check the input device, unmute it or raise the input level.";
 
 export default function Home() {
   const socketRef = useRef<WebSocket | null>(null);
@@ -168,6 +171,8 @@ export default function Home() {
   const fallbackFrameBufferRef = useRef<Pcm16FrameBuffer | null>(null);
   const speechDetectorRef = useRef<SpeechDetector | null>(null);
   const lastVadUiUpdateAtRef = useRef(0);
+  const lastSignalAtRef = useRef(0);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
   const liveModeRef = useRef(false);
   const liveListeningRef = useRef(false);
   const [connected, setConnected] = useState(false);
@@ -327,6 +332,23 @@ export default function Home() {
       socketRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!liveMode || vadSnapshot?.state !== "calibrating") return;
+    const generation = liveModeGenerationRef.current;
+    // Some devices send only zeroes. Others send no frames at all, so the
+    // deadline must run independently of the AudioWorklet callback.
+    const timer = window.setInterval(() => {
+      if (
+        generation !== liveModeGenerationRef.current ||
+        speechDetectorRef.current?.getSnapshot().state !== "calibrating" ||
+        performance.now() - lastSignalAtRef.current < noSignalTimeoutMs
+      ) return;
+      cleanupLiveMode(false);
+      setMicError(noSignalMessage);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [liveMode, vadSnapshot?.state]);
 
   function handleServerMessage(message: ServerMessage): void {
     if (message.type === WS_EVENTS.SESSION_START) {
@@ -852,8 +874,8 @@ export default function Home() {
       return;
     }
 
+    const generation = ++liveModeGenerationRef.current;
     try {
-      const generation = ++liveModeGenerationRef.current;
       setError(null);
       setMicError(null);
       setRecordingStatus("Starting live mode...");
@@ -864,7 +886,7 @@ export default function Home() {
         socketRef.current.readyState !== WebSocket.OPEN
       ) {
         stream.getTracks().forEach((track) => track.stop());
-        setRecordingStatus(null);
+        if (generation === liveModeGenerationRef.current) setRecordingStatus(null);
         return;
       }
       streamRef.current = stream;
@@ -873,15 +895,18 @@ export default function Home() {
       const resetAt = performance.now();
       const resetSnapshot = speechDetectorRef.current?.reset(resetAt) ?? null;
       lastVadUiUpdateAtRef.current = resetAt;
+      lastSignalAtRef.current = resetAt;
       setVadSnapshot(resetSnapshot);
-      await setupVadPipeline(stream);
       setLiveMode(true);
+      await setupVadPipeline(stream);
+      if (generation !== liveModeGenerationRef.current) return;
       setRecordingStatus(
-        vadConfig.adaptiveEnabled
+        speechDetectorRef.current?.getSnapshot().state === "calibrating"
           ? "Live mode calibrating ambient noise..."
           : "Live mode listening..."
       );
     } catch {
+      if (generation !== liveModeGenerationRef.current) return;
       cleanupLiveMode(false);
       setMicError("Could not start live mode. Text input is still available.");
     }
@@ -910,6 +935,7 @@ export default function Home() {
       const node = new AudioWorkletNode(audioContext, "open-gpt-live-vad");
       node.port.onmessage = (event: MessageEvent<VadWorkletFrame>) => {
         if (
+          streamRef.current === stream &&
           typeof event.data.rms === "number" &&
           event.data.pcm instanceof ArrayBuffer &&
           event.data.sampleRate === LIVE_PCM_SAMPLE_RATE
@@ -931,6 +957,7 @@ export default function Home() {
       fallbackResamplerRef.current = resampler;
       fallbackFrameBufferRef.current = frameBuffer;
       processor.onaudioprocess = (event) => {
+        if (streamRef.current !== stream) return;
         const input = event.inputBuffer.getChannelData(0);
         const resampled = resampler.push(input);
         for (const frame of frameBuffer.push(resampled)) {
@@ -954,6 +981,7 @@ export default function Home() {
     }
 
     const now = performance.now();
+    if (Number.isFinite(rms) && rms > 0) lastSignalAtRef.current = now;
     const detector = speechDetectorRef.current;
     if (!detector) {
       return;
@@ -976,12 +1004,13 @@ export default function Home() {
       playbackActive,
       suppressStartsUntil: playbackVadSuppressedUntilRef.current
     });
-    if (result.event || now - lastVadUiUpdateAtRef.current >= 150) {
+    const calibrated = wasCalibrating && result.snapshot.state !== "calibrating";
+    if (calibrated || result.event || now - lastVadUiUpdateAtRef.current >= 150) {
       lastVadUiUpdateAtRef.current = now;
       setVadSnapshot(result.snapshot);
     }
 
-    if (wasCalibrating && result.snapshot.state !== "calibrating") {
+    if (calibrated) {
       setRecordingStatus("Live mode listening...");
     }
 
@@ -1598,7 +1627,27 @@ export default function Home() {
           播放语音回复
         </button>
       ) : null}
-      {micError ? <p className="error">{micError}</p> : null}
+      {micError === noSignalMessage ? (
+        <div className="error micRecovery" role="alert">
+          <span>{micError}</span>
+          <button
+            type="button"
+            disabled={!connected || recording}
+            onClick={() => void toggleLiveMode()}
+          >
+            Retry microphone
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMicError(null);
+              textInputRef.current?.focus();
+            }}
+          >
+            Use text
+          </button>
+        </div>
+      ) : micError ? <p className="error">{micError}</p> : null}
       {error ? <p className="error">{error}</p> : null}
 
       <form
@@ -1609,6 +1658,7 @@ export default function Home() {
         }}
       >
         <input
+          ref={textInputRef}
           aria-label="Message"
           placeholder="Type a message"
           value={input}

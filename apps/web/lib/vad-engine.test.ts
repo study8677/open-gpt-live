@@ -73,6 +73,31 @@ describe("AdaptiveVadEngine", () => {
     expect(harness.engine.getSnapshot().speechThreshold).toBeGreaterThan(0.006);
   });
 
+  it("waits for usable input before calibrating even after a long startup delay", () => {
+    const harness = createHarness();
+    expect(harness.repeat(0, 100)).toEqual([]);
+    expect(harness.frame(Number.NaN).snapshot).toMatchObject({
+      state: "calibrating",
+      calibrationProgress: 0
+    });
+    expect(harness.frame(0.0002, { advanceMs: 2_000 }).snapshot).toMatchObject({
+      state: "calibrating",
+      calibrationProgress: 0
+    });
+    harness.repeat(0.0002, 4);
+    expect(harness.engine.getSnapshot().state).toBe("idle");
+  });
+
+  it("does not treat a single spike followed by a muted source as ready", () => {
+    const harness = createHarness();
+    harness.frame(0.02);
+    harness.repeat(0, 80);
+    expect(harness.engine.getSnapshot()).toMatchObject({
+      state: "calibrating",
+      calibrationProgress: 0
+    });
+  });
+
   it("rejects a one-frame noise spike during idle", () => {
     const harness = createHarness();
     calibrate(harness);

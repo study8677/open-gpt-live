@@ -24,6 +24,7 @@ and the project uses semantic versioning while it remains pre-1.0.
 
 ### Changed
 
+- Silent or stalled input during adaptive calibration now releases the microphone and offers retry or text input.
 - Push-to-talk keeps the pointer captured when a recording notice shifts the button.
 
 - OpenAI-compatible HTTP adapters now support explicit keyless self-hosted base

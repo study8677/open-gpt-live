@@ -23,6 +23,13 @@ Before starting, confirm `curl http://127.0.0.1:8787/healthz` returns `status: o
 6. Confirm the partial transcript is replaced by a normal final user message.
 7. Confirm the assistant responds through the existing LLM/TTS path.
 
+## Missing Microphone Signal
+
+1. Start adaptive Live Mode with a zero-gain source or a capture stream that supplies no frames.
+2. Confirm the detector never reports ready. After about four seconds the microphone should be released and the page should show **No microphone signal**.
+3. Restore the input, click **Retry microphone**, wait for idle and complete a voice turn.
+4. Reproduce the silent start and click **Use text**. Confirm the composer receives focus and a text turn completes without reopening the microphone.
+
 ## Adaptive Noise And Short-Sound Rejection
 
 1. Start Live Mode in steady fan or air-conditioner noise and remain quiet during calibration.

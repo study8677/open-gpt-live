@@ -48,7 +48,7 @@ pnpm demo
 
 1. 打开[本机演示页](http://127.0.0.1:3399)，等到 **Connected** 后发一句文字。看到逐步出现的回复并听到提示音，就说明收发和播放已跑通。
 2. 按住 **Hold to Talk**，允许麦克风访问，说一句话后松手。如果权限弹窗打断了按压，授权后再按一次。收到音频后会显示 `[Demo] Audio received.`。
-3. 想试免按键对话，点击 **Live experimental**。先保持安静，等 **Voice activity** 显示 **idle** 后说话，再停顿。
+3. 想试免按键对话，点击 **Live experimental**。先保持安静，等 **Voice activity** 显示 **idle** 后说话，再停顿。如果校准时连续四秒没有信号，检查麦克风后点击 **Retry microphone** 重试，或点 **Use text** 改用文字。
 
 浏览器和 Gateway 都在本机运行。演示使用固定的模拟转写、回复和 WAV 提示音，不会调用模型。延迟面板显示的是模拟过程的耗时。如连接失败，先看[演示服务状态](http://127.0.0.1:8799/healthz)。
 

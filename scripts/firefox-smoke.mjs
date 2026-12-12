@@ -53,7 +53,7 @@ try {
       source.frequency.value = 650;
       const gain = context.createGain();
       // A nonzero floor keeps the synthetic track active during calibration.
-      gain.gain.value = 0.0003;
+      gain.gain.value = smoke.silent ? 0 : 0.0003;
       source.connect(gain);
       gain.connect(destination);
       source.start();
@@ -74,8 +74,8 @@ try {
     await page.getByRole("textbox").fill("demo");
     await button("Send").click();
   };
-  const liveTurn = async () => {
-    await button("Live experimental").click();
+  const liveTurn = async (start = "Live experimental") => {
+    await button(start).click();
     await page.waitForFunction(() => document.querySelector(".vadPanel dd")?.textContent === "idle");
     await page.evaluate(() => window.smoke.pulse());
     await page.waitForFunction(() => document.querySelector(".vadPanel dd")?.textContent === "speaking");
@@ -123,11 +123,32 @@ try {
   assert.deepEqual(paths, [2, 0]);
   console.log("PASS Live Mode, AudioWorklet, reconnect and track cleanup");
 
+  const silentStart = async () => {
+    await page.evaluate(() => { window.smoke.silent = true; });
+    await button("Live experimental").click();
+    await page.getByText("calibrating 0%", { exact: true }).waitFor();
+    await page.getByText(/No microphone signal/).waitFor();
+    await tracksReleased();
+    assert.equal(await page.locator(".vadPanel dd").first().innerText(), "off");
+    await page.evaluate(() => { window.smoke.silent = false; });
+  };
+  await silentStart();
+  await liveTurn("Retry microphone");
+  await waitForPlayback(5);
+  await button("Live on").click();
+  await tracksReleased();
+  await silentStart();
+  await button("Use text").click();
+  assert.equal(await page.getByRole("textbox").evaluate((el) => el === document.activeElement), true);
+  await textTurn();
+  await waitForPlayback(6);
+  console.log("PASS silent input, capture release, microphone retry and text recovery");
+
   await page.evaluate(() => { window.smoke.deny = true; });
   await hold.click();
   await page.getByText(/Microphone permission was denied/).waitFor();
   await textTurn();
-  await waitForPlayback(5);
+  await waitForPlayback(7);
   console.log("PASS simulated permission denial and text fallback");
   console.log("Firefox", browser.version(), "synthetic media only", [...formats]);
 } finally {

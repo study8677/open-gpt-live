@@ -37,7 +37,7 @@ reply and a generated WAV tone for the three providers.
 | Live Mode | Pass with synthetic input | Calibration reached idle. The tone triggered speaking and a reply. AudioWorklet sent 24 kHz PCM, with no ScriptProcessor fallback. |
 | Reconnect | Pass | Closing the browser socket released capture. A new session started and completed another Live turn. |
 | Permission denial | Pass in simulation | A synthetic `NotAllowedError` showed the permission message. Text and playback still worked. |
-| Digital silence | Fail in test setup | Set both idle gain values to zero in the smoke script. Calibration stayed at 0% before a pulse was sent. The passing fixture uses a faint background signal. |
+| Digital silence | Pass after fix | With zero gain the earlier build stayed at 0%. The updated test verified that capture stops, retry with signal completes a Live turn, and the text action focuses the composer and allows another turn. |
 | Physical microphone, real permission dialog, speaker echo, speech accuracy and timing | Not tested | Repeat the [device checklist](live-mode-smoke-test.md) on stock Firefox with a real provider. |
 | Blocked autoplay, fallback processor, long turns, barge-in and provider restart | Not tested | Record these separately before expanding the support claim. |
 

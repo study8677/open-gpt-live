@@ -48,7 +48,7 @@ pnpm demo
 
 1. Open [the local demo](http://127.0.0.1:3399) and wait for **Connected**. Send a short text message. A streamed reply and a chime confirm playback.
 2. Press and hold **Hold to Talk**. Allow the microphone, speak once, then release. If the permission prompt interrupted the press, hold the button again. Look for **[Demo] Audio received.**
-3. For hands-free input, click **Live experimental**. Stay quiet until **Voice activity** shows **idle**, then speak and pause.
+3. For hands-free input, click **Live experimental**. Stay quiet until **Voice activity** shows **idle**, then speak and pause. If no signal arrives for four seconds, check the input device and select **Retry microphone** or **Use text**.
 
 This runs the browser and Gateway on your computer. The demo uses a fixed transcript and reply, plus a WAV chime. It makes no model calls. Its timings reflect the simulation. Check [demo health](http://127.0.0.1:8799/healthz) if the page cannot connect.
 
