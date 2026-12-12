@@ -33,6 +33,69 @@
   <img alt="License" src="https://img.shields.io/badge/license-MIT-191919?style=flat-square" />
 </p>
 
+## 5-minute quickstart
+
+### Try a voice turn without an API key
+
+Use Node.js 22.13+ and pnpm 11+ in a POSIX shell. Skip the first two commands if you already have a checkout open.
+
+```bash
+git clone https://github.com/study8677/open-gpt-live.git
+cd open-gpt-live
+pnpm install --frozen-lockfile
+pnpm demo
+```
+
+1. Open [the local demo](http://127.0.0.1:3399) and wait for **Connected**. Send a short text message. A streamed reply and a chime confirm playback.
+2. Press and hold **Hold to Talk**. Allow the microphone, speak once, then release. If the permission prompt interrupted the press, hold the button again. Look for **[Demo] Audio received.**
+3. For hands-free input, click **Live experimental**. Stay quiet until **Voice activity** shows **idle**, then speak and pause.
+
+This runs the browser and Gateway on your computer. The demo uses a fixed transcript and reply, plus a WAV chime. It makes no model calls. Its timings reflect the simulation. Check [demo health](http://127.0.0.1:8799/healthz) if the page cannot connect.
+
+### Talk to a real model
+
+Stop the demo with Ctrl+C. From the installed repository, create `.env` only if you do not already have one.
+
+```bash
+test -f .env || cp .env.example .env
+```
+
+Set `OPENAI_API_KEY` in `.env` for a provider that supports chat, transcription and speech. See [configuration](docs/configuration.md) for separate credentials and base URLs. The default cloud setup sends text and audio to the configured providers and may incur charges.
+
+```bash
+pnpm dev
+```
+
+Open [the web app](http://localhost:3000), wait for **Connected**, then hold **Hold to Talk** and ask a short question. Release to see your transcript, the streamed answer and a spoken reply. Check [Gateway health](http://localhost:8787/healthz) if disconnected. If text works but speech fails, check microphone permission and the STT/TTS settings separately.
+
+### Local AI without a cloud key
+
+The experimental Docker profile uses Ollama for the LLM and Speaches for open-source faster-whisper STT plus Kokoro TTS:
+
+```bash
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai up --build
+```
+
+The first start downloads about 1.8 GB of model weights plus container images. It requires no OpenAI key, but real microphone and local-model acceptance is still pending. See the [local AI guide](docs/local-ai.md) for health checks, the provider smoke script, resource notes, and the exact browser checklist.
+
+### Useful profiles
+
+Text replies without TTS:
+
+```dotenv
+TTS_ENABLED=false
+```
+
+Native streaming transcription for Live Mode:
+
+```dotenv
+STT_REALTIME_ENABLED=true
+STT_REALTIME_MODEL=gpt-realtime-whisper
+STT_REALTIME_DELAY=low
+```
+
+Realtime STT is opt-in because a generic OpenAI-compatible HTTP provider may not implement OpenAI's Realtime WebSocket protocol. See [configuration.md](docs/configuration.md) for separate keys, provider URLs, VAD tuning, and all environment variables.
+
 ![OpenGPT Live browser interface](output/playwright/live-voice.png)
 
 ## Speak. See it. Hear it. Interrupt it.
@@ -85,58 +148,6 @@ OpenGPT Live is a self-hostable realtime voice AI reference implementation for t
 | Local inference | Experimental Ollama + open-source speech profile | Usually cloud-first |
 | Operations | You own deployment and tuning | Provider owns infrastructure |
 
-## 5-minute quickstart
-
-Requirements: Node.js 22.13+ and pnpm 11+.
-
-```bash
-pnpm install
-cp .env.example .env
-```
-
-Set at least the LLM key in `.env`:
-
-```dotenv
-OPENAI_API_KEY=sk-your-key
-```
-
-Then start the Web app and Gateway:
-
-```bash
-pnpm dev
-```
-
-Open [http://localhost:3000](http://localhost:3000). Gateway health is available at [http://localhost:8787/healthz](http://localhost:8787/healthz).
-
-### Local AI without a cloud key
-
-The experimental Docker profile uses Ollama for the LLM and Speaches for open-source faster-whisper STT plus Kokoro TTS:
-
-```bash
-cp .env.local-ai.example .env
-docker compose --profile local-ai up --build
-```
-
-The first start downloads about 1.8 GB of model weights plus container images. It requires no OpenAI key, but real microphone and local-model acceptance is still pending. See the [local AI guide](docs/local-ai.md) for health checks, the provider smoke script, resource notes, and the exact browser checklist.
-
-### Useful profiles
-
-Text replies without TTS:
-
-```dotenv
-TTS_ENABLED=false
-```
-
-Native streaming transcription for Live Mode:
-
-```dotenv
-STT_REALTIME_ENABLED=true
-STT_REALTIME_MODEL=gpt-realtime-whisper
-STT_REALTIME_DELAY=low
-```
-
-Realtime STT is opt-in because a generic OpenAI-compatible HTTP provider may not implement OpenAI's Realtime WebSocket protocol. See [configuration.md](docs/configuration.md) for separate keys, provider URLs, VAD tuning, and all environment variables.
-
 ## How it works
 
 ```mermaid
@@ -169,6 +180,7 @@ The default Streaming STT adapter follows OpenAI's official [Realtime transcript
 ## Quality and production commands
 
 ```bash
+pnpm docs:check  # local Markdown links and images
 pnpm typecheck   # all workspaces
 pnpm test        # protocol, Gateway, adapter, and browser-state tests
 pnpm build       # bundled Gateway + optimized Next.js build
@@ -191,11 +203,11 @@ These constraints are intentional. The next product layer should be built on a v
 
 ## FAQ
 
-**Can it run without an OpenAI key?** Yes. The experimental local profile uses Ollama, faster-whisper, and Kokoro; its real-device acceptance checklist is still open.
+**Can it run without an OpenAI key?** Yes. Run `pnpm demo` to test local transport and playback without inference. The experimental local profile uses Ollama, faster-whisper, and Kokoro; its real-device acceptance checklist is still open.
 
 **Does local Live Mode produce partial transcripts?** Not yet. It uses batch STT after the turn ends. OpenAI Realtime remains the currently implemented partial-transcript path.
 
-**Which browser should I use?** Chromium is the verified baseline. Firefox and Safari need the checks documented in [browser-support.md](docs/browser-support.md).
+**Which browser should I use?** Chromium is the verified baseline. Firefox passed a [synthetic audio smoke test](docs/browser-support.md). Real microphone testing on Firefox and Safari is still pending.
 
 **Does adaptive VAD solve echo?** No. It calibrates ambient noise and improves turn timing, but it is not acoustic echo cancellation or a speech-classification model.
 
@@ -206,6 +218,7 @@ These constraints are intentional. The next product layer should be built on a v
 - [WebSocket protocol](docs/protocol.md)
 - [Configuration reference](docs/configuration.md)
 - [Local AI profile](docs/local-ai.md)
+- [Voice latency report template](docs/voice-benchmark.md)
 - [Live Mode smoke test](docs/live-mode-smoke-test.md)
 - [Browser support](docs/browser-support.md)
 - [Production deployment](docs/deployment.md)

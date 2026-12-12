@@ -8,6 +8,9 @@ and the project uses semantic versioning while it remains pre-1.0.
 
 ### Added
 
+- A local `pnpm demo` for testing capture, WebSocket turns and playback without model calls.
+- An optional Firefox smoke script, a voice benchmark template and an offline documentation link check.
+
 - Contribution, security, conduct, issue, and pull request guidance for the
   community.
 - Request-scoped browser and Gateway latency telemetry for STT, LLM, TTS, and
@@ -20,6 +23,8 @@ and the project uses semantic versioning while it remains pre-1.0.
   checks, bilingual setup guides, and a host-side contract smoke script.
 
 ### Changed
+
+- Push-to-talk keeps the pointer captured when a recording notice shifts the button.
 
 - OpenAI-compatible HTTP adapters now support explicit keyless self-hosted base
   URLs without sending an `Authorization` header. Hosted `api.openai.com`

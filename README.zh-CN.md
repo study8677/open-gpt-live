@@ -33,6 +33,69 @@
   <img alt="License" src="https://img.shields.io/badge/license-MIT-191919?style=flat-square" />
 </p>
 
+## 5 分钟快速开始
+
+### 先跑通一次无需密钥的语音演示
+
+需要 Node.js 22.13+、pnpm 11+ 和 POSIX 兼容的终端。首次下载项目时运行以下命令。
+
+```bash
+git clone https://github.com/study8677/open-gpt-live.git
+cd open-gpt-live
+pnpm install --frozen-lockfile
+pnpm demo
+```
+
+1. 打开[本机演示页](http://127.0.0.1:3399)，等到 **Connected** 后发一句文字。看到逐步出现的回复并听到提示音，就说明收发和播放已跑通。
+2. 按住 **Hold to Talk**，允许麦克风访问，说一句话后松手。如果权限弹窗打断了按压，授权后再按一次。收到音频后会显示 `[Demo] Audio received.`。
+3. 想试免按键对话，点击 **Live experimental**。先保持安静，等 **Voice activity** 显示 **idle** 后说话，再停顿。
+
+浏览器和 Gateway 都在本机运行。演示使用固定的模拟转写、回复和 WAV 提示音，不会调用模型。延迟面板显示的是模拟过程的耗时。如连接失败，先看[演示服务状态](http://127.0.0.1:8799/healthz)。
+
+### 切换到真实模型
+
+用 Ctrl+C 停止演示。在已安装依赖的项目目录中运行以下命令，已有的 `.env` 会保留。
+
+```bash
+test -f .env || cp .env.example .env
+```
+
+在 `.env` 中配置 `OPENAI_API_KEY`，确认服务支持聊天、转写和语音合成。也可以根据[配置文档](docs/configuration.md)为三项服务分别设置密钥和地址。默认云端模式会将文字和音频发送给配置的服务商，可能产生费用。
+
+```bash
+pnpm dev
+```
+
+打开[模型对话页面](http://localhost:3000)，等到 **Connected** 后按住 **Hold to Talk** 问一句，松手后查看转写、流式回答并听取语音回复。如果无法连接，先检查 [Gateway 状态](http://localhost:8787/healthz)。如果只有文字能用，分别检查麦克风权限和 STT、TTS 配置。
+
+### 不使用云端 Key 的本地 AI
+
+实验性的 Docker profile 使用 Ollama 作为 LLM，使用 Speaches 提供开源 faster-whisper STT 和 Kokoro TTS：
+
+```bash
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai up --build
+```
+
+第一次启动约需下载 1.8 GB 模型权重，另外还会下载容器镜像。它不需要 OpenAI Key，但真实麦克风和本地模型验收仍待完成。健康检查、Provider 冒烟脚本、资源说明和浏览器验收步骤见[本地 AI 中文文档](docs/local-ai.zh-CN.md)。
+
+### 常用模式
+
+只要文字回答，不播放 TTS：
+
+```dotenv
+TTS_ENABLED=false
+```
+
+为连续语音模式启用真正的流式转写：
+
+```dotenv
+STT_REALTIME_ENABLED=true
+STT_REALTIME_MODEL=gpt-realtime-whisper
+STT_REALTIME_DELAY=low
+```
+
+流式 STT 默认关闭，因为普通的 OpenAI-compatible HTTP 服务不一定实现 OpenAI Realtime WebSocket 协议。独立密钥、模型地址、VAD 参数和完整环境变量见 [配置文档](docs/configuration.md)。
+
 ![OpenGPT Live 浏览器界面](output/playwright/live-voice.png)
 
 ## 开口说话，看见转写，听到回答，随时插话
@@ -85,58 +148,6 @@ OpenGPT Live 是一份可自托管的实时语音 AI 参考实现，位于浏览
 | 本地推理 | 实验性 Ollama + 开源语音 profile | 通常以云端为主 |
 | 运维责任 | 自己掌控部署和调优 | Provider 负责基础设施 |
 
-## 5 分钟快速开始
-
-需要 Node.js 22.13+ 和 pnpm 11+。
-
-```bash
-pnpm install
-cp .env.example .env
-```
-
-在 `.env` 中至少配置 LLM Key：
-
-```dotenv
-OPENAI_API_KEY=sk-your-key
-```
-
-启动 Web 和 Gateway：
-
-```bash
-pnpm dev
-```
-
-打开 [http://localhost:3000](http://localhost:3000)。Gateway 健康检查位于 [http://localhost:8787/healthz](http://localhost:8787/healthz)。
-
-### 不使用云端 Key 的本地 AI
-
-实验性的 Docker profile 使用 Ollama 作为 LLM，使用 Speaches 提供开源 faster-whisper STT 和 Kokoro TTS：
-
-```bash
-cp .env.local-ai.example .env
-docker compose --profile local-ai up --build
-```
-
-第一次启动约需下载 1.8 GB 模型权重，另外还会下载容器镜像。它不需要 OpenAI Key，但真实麦克风和本地模型验收仍待完成。健康检查、Provider 冒烟脚本、资源说明和浏览器验收步骤见[本地 AI 中文文档](docs/local-ai.zh-CN.md)。
-
-### 常用模式
-
-只要文字回答，不播放 TTS：
-
-```dotenv
-TTS_ENABLED=false
-```
-
-为连续语音模式启用真正的流式转写：
-
-```dotenv
-STT_REALTIME_ENABLED=true
-STT_REALTIME_MODEL=gpt-realtime-whisper
-STT_REALTIME_DELAY=low
-```
-
-流式 STT 默认关闭，因为普通的 OpenAI-compatible HTTP 服务不一定实现 OpenAI Realtime WebSocket 协议。独立密钥、模型地址、VAD 参数和完整环境变量见 [配置文档](docs/configuration.md)。
-
 ## 工作原理
 
 ```mermaid
@@ -169,6 +180,7 @@ packages/adapters    批式与流式模型 Provider 接口
 ## 质量与生产命令
 
 ```bash
+pnpm docs:check  # 检查本地文档链接和图片
 pnpm typecheck   # 检查全部 workspace
 pnpm test        # 协议、Gateway、Adapter 和浏览器状态测试
 pnpm build       # 打包 Gateway，构建 Next.js 生产版本
@@ -191,11 +203,11 @@ GitHub Actions 会在每次推送和 Pull Request 中执行类型检查、测试
 
 ## 常见问题
 
-**可以不使用 OpenAI Key 吗？** 可以。实验性本地 profile 使用 Ollama、faster-whisper 和 Kokoro；真实设备验收清单仍未全部完成。
+**可以不使用 OpenAI Key 吗？** 可以。`pnpm demo` 能在无密钥的情况下模拟语音对话。实验性本地 profile 使用 Ollama、faster-whisper 和 Kokoro；真实设备验收清单仍未全部完成。
 
 **本地 Live Mode 有临时转写吗？** 暂时没有。本地链路在一轮说完后执行批式 STT；当前已实现的临时转写路径仍是 OpenAI Realtime。
 
-**应该使用哪个浏览器？** 已验证基线是 Chromium。Firefox 和 Safari 需要按[浏览器支持说明](docs/browser-support.md)继续验收。
+**应该使用哪个浏览器？** 已验证基线是 Chromium。Firefox 已通过[合成音频测试](docs/browser-support.md)，Firefox 和 Safari 仍需真实麦克风验收。
 
 **动态 VAD 能彻底解决回声吗？** 不能。它会校准环境噪声并改进轮次时机，但不等于声学回声消除，也不是语音分类模型。
 
@@ -206,6 +218,7 @@ GitHub Actions 会在每次推送和 Pull Request 中执行类型检查、测试
 - [WebSocket 协议](docs/protocol.md)
 - [配置参考](docs/configuration.md)
 - [本地 AI 配置](docs/local-ai.zh-CN.md)
+- [语音延迟基准报告模板](docs/voice-benchmark.md)
 - [Live Mode 冒烟测试](docs/live-mode-smoke-test.md)
 - [浏览器支持](docs/browser-support.md)
 - [生产部署](docs/deployment.md)

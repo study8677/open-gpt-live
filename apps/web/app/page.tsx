@@ -103,8 +103,11 @@ type ConnectionStatus =
   | "reconnecting"
   | "disconnected";
 
-const gatewayUrl =
-  process.env.NEXT_PUBLIC_GATEWAY_WS_URL ?? "ws://localhost:8787";
+const isLocalDemo =
+  process.env.NODE_ENV === "development" && process.env.NEXT_PUBLIC_LOCAL_DEMO === "1";
+const gatewayUrl = isLocalDemo
+  ? "ws://127.0.0.1:8799"
+  : (process.env.NEXT_PUBLIC_GATEWAY_WS_URL ?? "ws://localhost:8787");
 
 const vadConfig = resolveVadConfig({
   adaptiveEnabled: process.env.NEXT_PUBLIC_VAD_ADAPTIVE_ENABLED,
@@ -1525,7 +1528,14 @@ export default function Home() {
       <header className="header">
         <div>
           <h1>OpenGPT Live</h1>
-          <p>Live voice, streaming transcripts, and barge-in over WebSocket</p>
+          {isLocalDemo ? (
+            <p>
+              <strong>Local demo</strong> · Audio stays on this computer. The
+              transcript and reply are simulated. A chime tests playback.
+            </p>
+          ) : (
+            <p>Live voice, streaming transcripts, and barge-in over WebSocket</p>
+          )}
         </div>
         <div className={connected ? "status connected" : "status"}>
           {connectionStatus === "connected"
@@ -1562,7 +1572,9 @@ export default function Home() {
       <section className="messages" aria-live="polite">
         {messages.length === 0 ? (
           <p className="empty">
-            Type a message, hold to talk, or turn on Live mode.
+            {isLocalDemo
+              ? "Send a message to test playback. Press and hold “Hold to Talk” to try the microphone."
+              : "Type a message, hold to talk, or turn on Live mode."}
           </p>
         ) : (
           messages.map((message) => (
@@ -1571,7 +1583,9 @@ export default function Home() {
               key={message.id}
             >
               <strong>{message.role === "user" ? "You" : "Assistant"}</strong>
-              {message.source === "audio" ? <span>transcribed speech</span> : null}
+              {message.source === "audio" ? (
+                <span>{isLocalDemo ? "demo transcript" : "transcribed speech"}</span>
+              ) : null}
               <p>{message.content || "..."}</p>
             </article>
           ))
@@ -1620,16 +1634,23 @@ export default function Home() {
             liveMode || !connected || (Boolean(activeRequestId) && !recording)
           }
           onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0) return;
             event.preventDefault();
+            // The permission/recording notice can move this button under a
+            // stationary pointer. Keep receiving events until actual release.
+            event.currentTarget.setPointerCapture(event.pointerId);
             void startRecording();
           }}
           onPointerUp={(event) => {
+            if (!event.isPrimary || event.button !== 0) return;
             event.preventDefault();
             stopRecording();
           }}
-          onPointerCancel={stopRecording}
-          onPointerLeave={() => {
-            stopRecording();
+          onPointerCancel={(event) => {
+            if (event.isPrimary) stopRecording();
+          }}
+          onLostPointerCapture={(event) => {
+            if (event.isPrimary) stopRecording();
           }}
         >
           {recording && !liveMode ? "Release" : "Hold to Talk"}

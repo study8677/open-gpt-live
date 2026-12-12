@@ -1354,7 +1354,7 @@ function normalizeAudioForBatchStt(
   };
 }
 
-function pcm16MonoToWav(pcm: Buffer, sampleRate: number): Buffer {
+export function pcm16MonoToWav(pcm: Buffer, sampleRate: number): Buffer {
   const header = Buffer.alloc(44);
   header.write("RIFF", 0, "ascii");
   header.writeUInt32LE(36 + pcm.byteLength, 4);

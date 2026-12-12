@@ -184,7 +184,7 @@ Star 数量无法被工程任务直接保证；本阶段优化的是被发现、
 - 已有 MIT License、双语 README、架构说明、截图和 CI。
 - 已开启 GitHub Discussions，并在当前分支补齐贡献指南、安全策略、Issue 模板和 PR 模板。
 - 暂无项目 homepage/在线 Demo；没有稳定公开地址前不设置失效链接。
-- README 暂无真实延迟 benchmark、VAD 优化前后对比和无云端 Key 的本地语音演示。
+- README 已提供无密钥的模拟语音演示。真实模型延迟 benchmark 和 VAD 优化前后对比仍待完成。
 
 ### GitHub description
 
@@ -229,6 +229,8 @@ Open-source realtime voice AI with adaptive VAD, latency telemetry, interruptibl
 - [x] 新增 Bug、Feature、Provider integration Issue 模板。
 - [x] 新增 Pull Request 模板，要求测试证据、截图/录音和兼容性说明。
 - [x] 建立标签体系：`area:vad`、`area:stt`、`area:tts`、`area:local-ai`、`provider:*`、`priority:*`。
+- [x] 增加 `pnpm docs:check`、[语音基准模板](docs/voice-benchmark.md) 和 [Firefox 合成音频测试](docs/browser-support.md)。
+- [ ] 在正式版 Firefox 上完成实际麦克风和真实语音服务的验收。
 - [x] 创建 3 个边界清晰的 `good first issue` / `help wanted`，覆盖链接检查、Firefox 兼容和 benchmark 模板。
 - [x] 开启 GitHub Discussions，用于模型配置、设备兼容和 Show & Tell。
 - [x] 增加 `CHANGELOG.md`；v0.3 完成后再发布对应 GitHub Release。

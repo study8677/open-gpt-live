@@ -1,5 +1,12 @@
 # Configuration
 
+For a local transport check, run `pnpm demo`. A separate Gateway entry point
+binds to `127.0.0.1:8799` and uses simulated providers without loading model
+credentials. The web demo binds to `127.0.0.1:3399` and sets
+`NEXT_PUBLIC_LOCAL_DEMO=1` for its dev process, overriding the Gateway URL.
+The demo uses a fixed transcript and a chime. Use `pnpm dev` with the
+configuration below to talk to real providers.
+
 OpenGPT Live keeps every model credential in the Gateway process. Variables whose names start with `NEXT_PUBLIC_` are compiled into the browser bundle and must never contain secrets.
 
 Start from the checked-in example:

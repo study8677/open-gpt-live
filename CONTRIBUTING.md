@@ -39,10 +39,17 @@ pnpm check
 You can also run its parts independently:
 
 ```bash
+pnpm docs:check
 pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+`pnpm docs:check` checks local Markdown links and images in root Markdown
+files, `docs/` and `.github/`. It also reads HTML links and images. It skips
+code examples, external URLs and heading fragments. A failure shows the
+source file, line number and destination. Run it offline or as part of
+`pnpm check` and CI.
 
 ## Repository map
 

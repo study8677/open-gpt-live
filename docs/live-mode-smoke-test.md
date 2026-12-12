@@ -2,6 +2,8 @@
 
 Use this checklist after `pnpm dev` with the gateway and web app connected.
 
+For a keyless check with a generated audio stream, follow the [Firefox smoke instructions](browser-support.md). Use the [benchmark report](voice-benchmark.md) for measured runs.
+
 Before starting, confirm `curl http://127.0.0.1:8787/healthz` returns `status: ok`. Set `STT_REALTIME_ENABLED=true` to verify native streaming transcription; repeat once with it disabled to verify the batch WAV fallback.
 
 ## Push-To-Talk Regression

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "demo": "NEXT_PUBLIC_LOCAL_DEMO=1 next dev -H 127.0.0.1 -p 3399",
     "dev": "next dev -p 3000",
     "build": "next build && cp -R .next/static .next/standalone/apps/web/.next/static && cp -R public .next/standalone/apps/web/public",
     "start": "node .next/standalone/apps/web/server.js",
