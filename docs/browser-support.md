@@ -2,7 +2,7 @@
 
 ## Verified baseline
 
-The current local browser smoke test targets Chromium. The production build, WebSocket connection, text input, reconnect UI, and responsive layout were manually exercised there; the optional Firefox check below covers a separate synthetic voice path.
+The current local browser smoke test targets Chromium. The production build, WebSocket connection, text input, reconnect UI, and responsive layout were manually exercised there; synthetic-audio demo checks in headless Chromium (147.0.7727.15) and the optional Firefox check below cover simulated voice paths (`pnpm demo` with a Web Audio oscillator) without replacing physical-microphone verification.
 
 The audio paths depend on browser APIs:
 

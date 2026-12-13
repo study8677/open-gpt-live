@@ -4,6 +4,15 @@ Use this checklist after `pnpm dev` with the gateway and web app connected.
 
 For a keyless check with a generated audio stream, follow the [Firefox smoke instructions](browser-support.md). Use the [benchmark report](voice-benchmark.md) for measured runs.
 
+## Synthetic Loopback vs. Physical Microphone
+
+Automated tests and `pnpm demo` exercise the Gateway and browser audio/WebSocket pipeline without paid keys or a physical microphone:
+
+- **Keyless loopback (`pnpm check` + `pnpm demo`)**: verifies protocol validation, Gateway session/turn orchestration, `AudioWorklet` PCM capture or `MediaRecorder` chunking via a synthetic Web Audio oscillator, adaptive VAD calibration/silence recovery, reconnect cleanup, and WAV chime playback.
+- **Physical microphone + real model (manual / authorized)**: still required to measure real microphone hardware gain, OS permission prompts, ambient room noise and keyboard rejection, first-syllable pre-roll on natural speech, speaker acoustic echo / barge-in, transcription accuracy, and real model latency in [the benchmark template](voice-benchmark.md).
+
+Never report synthetic demo timings as real voice or model performance.
+
 Before starting, confirm `curl http://127.0.0.1:8787/healthz` returns `status: ok`. Set `STT_REALTIME_ENABLED=true` to verify native streaming transcription; repeat once with it disabled to verify the batch WAV fallback.
 
 ## Push-To-Talk Regression
