@@ -39,4 +39,18 @@ describe("Pcm16FrameBuffer", () => {
     expect(frames[0][600]).toBe(2);
     expect(frames[1].every((sample) => sample === 2)).toBe(true);
   });
+
+  it("discards buffered samples when cleared", () => {
+    const buffer = new Pcm16FrameBuffer();
+    expect(buffer.push(new Int16Array(600).fill(1))).toHaveLength(0);
+
+    buffer.clear();
+    expect(buffer.push(new Int16Array(600).fill(2))).toHaveLength(0);
+
+    const frames = buffer.push(new Int16Array(600).fill(3));
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toEqual(
+      Int16Array.from({ length: 1_200 }, (_, index) => index < 600 ? 2 : 3)
+    );
+  });
 });
