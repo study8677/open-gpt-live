@@ -5,7 +5,6 @@ import {
   WS_EVENTS,
   createRequestId,
   parseServerMessage,
-  type ClientMessage,
   type ServerMessage
 } from "@open-gpt-live/protocol";
 import {
@@ -37,6 +36,7 @@ import {
   transitionRequest,
   type RequestLifecycleRegistry
 } from "../lib/request-lifecycle";
+import { sendRaw, sendTextTurn } from "../lib/send-text-turn";
 
 interface ChatMessage {
   id: string;
@@ -588,34 +588,30 @@ export default function Home() {
     }
 
     const requestId = createRequestId();
-    beginRequestLatency(requestId, "text");
-    beginRequest(requestLifecyclesRef.current, requestId, "responding");
-    setError(null);
-    setInput("");
-    setCurrentRequest(requestId);
-    setMessages((current) => [
-      ...current,
-      {
-        id: createRequestId(),
-        role: "user",
-        content: text,
-        requestId,
-        source: "text"
-      },
-      {
-        id: createRequestId(),
-        role: "assistant",
-        content: "",
-        requestId
-      }
-    ]);
-
-    if (!sendRaw(socket, {
-      type: WS_EVENTS.USER_TEXT,
-      requestId,
-      text
-    })) {
-      cancelRequest(requestId);
+    const sent = sendTextTurn(socket, requestId, text, () => {
+      beginRequestLatency(requestId, "text");
+      beginRequest(requestLifecyclesRef.current, requestId, "responding");
+      setError(null);
+      setInput("");
+      setCurrentRequest(requestId);
+      setMessages((current) => [
+        ...current,
+        {
+          id: createRequestId(),
+          role: "user",
+          content: text,
+          requestId,
+          source: "text"
+        },
+        {
+          id: createRequestId(),
+          role: "assistant",
+          content: "",
+          requestId
+        }
+      ]);
+    });
+    if (!sent) {
       setError("The message was not sent because the gateway disconnected.");
     }
   }
@@ -1802,19 +1798,6 @@ function VadPanel({
 
 function formatVadLevel(value: number | undefined): string {
   return value === undefined ? "—" : value.toFixed(4);
-}
-
-function sendRaw(socket: WebSocket, message: ClientMessage): boolean {
-  if (socket.readyState !== WebSocket.OPEN) {
-    return false;
-  }
-
-  try {
-    socket.send(JSON.stringify(message));
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function selectAudioMimeType(): string {
