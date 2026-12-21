@@ -11,10 +11,12 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   page.setDefaultTimeout(12_000);
   const formats = new Set();
+  let textFrames = 0;
   page.on("websocket", (socket) => {
     if (!socket.url().startsWith("ws://127.0.0.1:8799/")) return;
     socket.on("framesent", ({ payload }) => {
       const message = JSON.parse(payload);
+      if (message.type === "user.text") textFrames++;
       if (message.type === "audio.chunk" && message.chunk) formats.add(message.mimeType);
     });
   });
@@ -87,9 +89,35 @@ try {
   await page.goto(url);
   await page.getByText("Local demo", { exact: true }).waitFor();
   await page.locator(".status.connected").waitFor();
-  await textTurn();
+  const draft = "  demo  ";
+  const composer = page.getByRole("textbox");
+  await composer.fill(draft);
+  for (const failure of ["closing", "throw"]) {
+    await page.evaluate((failure) => {
+      const socket = window.smoke.gateway;
+      if (failure === "closing") {
+        Object.defineProperty(socket, "readyState", { configurable: true, value: WebSocket.CLOSING });
+      } else {
+        socket.send = () => { throw new Error("simulated send failure"); };
+      }
+    }, failure);
+    await button("Send").click();
+    await page.getByText("The message was not sent because the gateway disconnected.", { exact: true }).waitFor();
+    assert.equal(await composer.inputValue(), draft);
+    assert.equal(await page.locator(".messages article").count(), 0);
+    await page.evaluate(() => {
+      delete window.smoke.gateway.readyState;
+      delete window.smoke.gateway.send;
+    });
+  }
+  assert.equal(textFrames, 0);
+  await button("Send").click();
   await waitForPlayback(1);
-  console.log("PASS text and WAV playback");
+  assert.equal(textFrames, 1);
+  assert.equal(await composer.inputValue(), "");
+  assert.equal(await page.locator(".messages .user p").innerText(), draft.trim());
+  assert.equal(await page.locator(".messages .assistant").count(), 1);
+  console.log("PASS failed text sends preserve the draft; manual retry and WAV playback");
 
   // Keep the pointer stationary as the status notice moves the button.
   const hold = button("Hold to Talk");

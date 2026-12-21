@@ -24,6 +24,7 @@ and the project uses semantic versioning while it remains pre-1.0.
 
 ### Changed
 
+- If a text send fails immediately, the composer keeps the draft for a manual retry without adding it to the transcript.
 - Silent or stalled input during adaptive calibration now releases the microphone and offers retry or text input.
 - Push-to-talk keeps the pointer captured when a recording notice shifts the button.
 

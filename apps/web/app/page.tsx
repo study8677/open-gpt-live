@@ -588,6 +588,15 @@ export default function Home() {
     }
 
     const requestId = createRequestId();
+    if (!sendRaw(socket, {
+      type: WS_EVENTS.USER_TEXT,
+      requestId,
+      text
+    })) {
+      setError("The message was not sent because the gateway disconnected.");
+      return;
+    }
+
     beginRequestLatency(requestId, "text");
     beginRequest(requestLifecyclesRef.current, requestId, "responding");
     setError(null);
@@ -609,15 +618,6 @@ export default function Home() {
         requestId
       }
     ]);
-
-    if (!sendRaw(socket, {
-      type: WS_EVENTS.USER_TEXT,
-      requestId,
-      text
-    })) {
-      cancelRequest(requestId);
-      setError("The message was not sent because the gateway disconnected.");
-    }
   }
 
   async function startRecording(): Promise<void> {
