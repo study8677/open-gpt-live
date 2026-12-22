@@ -19,17 +19,31 @@ function* documents(root, dir = root) {
 
 function* links(markdown) {
   let fence;
+  let inComment = false;
   for (const [index, raw] of markdown.split(/\r?\n/).entries()) {
     const marker = raw.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
     if (fence) {
       if (marker?.startsWith(fence) && raw.trim() === marker) fence = undefined;
       continue;
     }
-    if (marker) {
+    if (marker && !inComment) {
       fence = marker;
       continue;
     }
-    const line = raw.replace(/(`+).*?\1/g, "");
+    let line = raw;
+    if (inComment) {
+      const end = line.indexOf("-->");
+      if (end === -1) continue;
+      line = line.slice(end + 3);
+      inComment = false;
+    }
+    // Scan from left to right so comment markers in inline code and fence
+    // markers in comments cannot change the state of subsequent lines.
+    line = line.replace(/(`+).*?\1|<!--.*?(?:-->|$)/g, (ignored) => {
+      if (!ignored.startsWith("<!--")) return "";
+      inComment = !ignored.endsWith("-->");
+      return " ";
+    });
     // Inline Markdown links/images, reference definitions and HTML links/images.
     for (const match of line.matchAll(/(?:\]\(\s*|^\s*\[[^\]]+\]:\s*)(?:<([^>]+)>|((?:[^\s()]|\([^()]*\))+))|<(?:a|img)\b[^>]*?\b(?:href|src)=["']([^"']+)["']/gi)) {
       yield { line: index + 1, target: match[1] ?? match[2] ?? match[3] };
