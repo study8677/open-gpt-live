@@ -94,3 +94,71 @@ test("comment markers in inline and fenced code do not hide subsequent links", (
     "README.md:7 → fourth.md (missing local target)"
   ]);
 });
+
+test("ignores multiline code spans and reports visible links on their source lines", () => {
+  const root = fixture({
+    "README.md": [
+      "[before](before.md) ``example",
+      "[fake](missing.md) ` <!--",
+      "end`` [after](after.md)",
+      "",
+      "`unmatched [same line](same.md)",
+      "[next line](next.md)",
+      "",
+      "<!-- ` --> [visible](visible.md)",
+      "~~~md", "`[fenced](fenced.md)", "~~~"
+    ].join("\r\n")
+  });
+  expect(checkLinks(root)).toEqual([
+    "README.md:1 → before.md (missing local target)",
+    "README.md:3 → after.md (missing local target)",
+    "README.md:5 → same.md (missing local target)",
+    "README.md:6 → next.md (missing local target)",
+    "README.md:8 → visible.md (missing local target)"
+  ]);
+});
+
+test("unmatched delimiters do not jump to a different block", () => {
+  const root = fixture({
+    "README.md": [
+      "## Heading with a literal `",
+      "[visible](after-heading.md) `",
+      "",
+      "Text ending in a literal `",
+      "- [item](list.md) `",
+      "",
+      "A ` before a fence",
+      "~~~", "`[sample](not-a-link.md)", "~~~",
+      "[outside](after-fence.md) `",
+      "[not a link]`code`(not-a-link.md)",
+      "",
+      "An escaped \\` [visible](after-escape.md)",
+      "An unpaired `",
+      "***",
+      "[visible](after-break.md) `",
+      "> Another ` [visible](in-quote.md)",
+      "",
+      "> A `quoted example",
+      "> [fake](not-a-link.md)",
+      "> ends here` [visible](after-quote.md)",
+      "",
+      "1. A literal ` [first](first-item.md)",
+      "2. Next item ` [second](second-item.md)",
+      "",
+      "A literal ` [visible](before-html.md)",
+      "<section>", "sample `", "</section>"
+    ].join("\n")
+  });
+  expect(checkLinks(root)).toEqual([
+    "README.md:2 → after-heading.md (missing local target)",
+    "README.md:5 → list.md (missing local target)",
+    "README.md:11 → after-fence.md (missing local target)",
+    "README.md:14 → after-escape.md (missing local target)",
+    "README.md:17 → after-break.md (missing local target)",
+    "README.md:18 → in-quote.md (missing local target)",
+    "README.md:22 → after-quote.md (missing local target)",
+    "README.md:24 → first-item.md (missing local target)",
+    "README.md:25 → second-item.md (missing local target)",
+    "README.md:27 → before-html.md (missing local target)"
+  ]);
+});
