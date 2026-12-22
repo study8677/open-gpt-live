@@ -25,9 +25,17 @@
 需要较新的 Docker Desktop，或安装了 Compose v2 的 Docker Engine。
 
 ```bash
-cp .env.local-ai.example .env
-docker compose --profile local-ai up --build
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai up --build
 ```
+
+这样可以保留已有的 `.env` 不被覆盖。Compose 使用 `--env-file` 做插值，Gateway 的 `env_file` 由 `OPEN_GPT_LIVE_ENV_FILE` 指定。如果要自定义本地配置，请复制到独立的 profile 文件，不要覆盖 `.env`：
+
+```bash
+test -f .env.local-ai || cp .env.local-ai.example .env.local-ai
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai docker compose --env-file .env.local-ai --profile local-ai up --build
+```
+
+使用自定义的 `.env.local-ai` 时，下方的 `OPEN_GPT_LIVE_ENV_FILE`、`--env-file` 和宿主机冒烟脚本都要指向同一个文件。
 
 第一次启动会拉取固定版本的 Provider 镜像，并由两个一次性初始化容器下载模型。启用 `local-ai` 时，正常成功路径上的 Gateway 会等待这两个任务；依赖被标为可选，只是为了让默认云端 profile 在没有本地服务时仍能启动。保持终端运行，看到任何初始化警告都应视为配置失败。后续启动会复用 `ollama-data` 和 `speaches-cache` 两个卷。
 
@@ -42,9 +50,11 @@ docker compose --profile local-ai up --build
 新开一个终端：
 
 ```bash
-docker compose --profile local-ai ps
-pnpm local-ai:check
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai ps
+node --env-file=.env.local-ai.example scripts/check-local-ai.mjs
 ```
+
+`pnpm local-ai:check` 固定读取 `.env`，因此这里直接通过 `node --env-file=...` 指定当前 profile 文件，避免误读云端配置。
 
 冒烟脚本需要本仓库要求的 Node.js 22.13+ 和 pnpm。它会检查服务健康和模型是否安装，读取一次流式 Chat Completions，生成一段中文 MP3，再把生成的音频提交给转写接口。它只验证 Provider 契约，不代表浏览器、麦克风、音质或延迟已经验收。
 
@@ -60,8 +70,8 @@ curl http://localhost:8787/healthz
 如果初始化容器失败，或缓存中的模型被删除，可以单独重新执行：
 
 ```bash
-docker compose --profile local-ai run --rm ollama-model
-docker compose --profile local-ai run --rm speaches-models
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai run --rm ollama-model
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai run --rm speaches-models
 ```
 
 ## 浏览器验收清单
@@ -89,13 +99,13 @@ docker compose --profile local-ai run --rm speaches-models
 停止服务但保留模型：
 
 ```bash
-docker compose --profile local-ai down
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai down
 ```
 
 只有确认要重新下载模型时才删除卷：
 
 ```bash
-docker compose --profile local-ai down --volumes
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai down --volumes
 ```
 
 ## 官方资料

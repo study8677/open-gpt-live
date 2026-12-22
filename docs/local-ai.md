@@ -25,9 +25,17 @@ The selected model licenses are separate from this repository's MIT license. Rev
 Requirements: a current Docker Desktop or Docker Engine with Compose v2.
 
 ```bash
-cp .env.local-ai.example .env
-docker compose --profile local-ai up --build
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai up --build
 ```
+
+This keeps any existing `.env` untouched. Compose uses `--env-file` for interpolation, while `OPEN_GPT_LIVE_ENV_FILE` selects the Gateway `env_file`. If you want custom local settings, copy the example to a separate file instead of overwriting `.env`:
+
+```bash
+test -f .env.local-ai || cp .env.local-ai.example .env.local-ai
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai docker compose --env-file .env.local-ai --profile local-ai up --build
+```
+
+Use the same file for `OPEN_GPT_LIVE_ENV_FILE`, `--env-file`, and the host-side smoke check below whenever you customize `.env.local-ai`.
 
 The first start pulls the pinned provider images and runs two one-shot model installers. When the `local-ai` profile is active, the Gateway waits for those jobs on the normal success path; the dependencies are optional only so the default cloud profile can still start without local services. Keep this terminal open and treat any init-job warning as a failed setup. Later starts reuse the named `ollama-data` and `speaches-cache` volumes.
 
@@ -42,9 +50,11 @@ During a conversation, browser audio goes to the local Gateway and then to the l
 In another terminal:
 
 ```bash
-docker compose --profile local-ai ps
-pnpm local-ai:check
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai ps
+node --env-file=.env.local-ai.example scripts/check-local-ai.mjs
 ```
+
+`pnpm local-ai:check` always loads `.env`, so pass the selected profile file directly with `node --env-file=...` to avoid reading cloud settings.
 
 The smoke script requires the repository's Node.js 22.13+ and pnpm baseline. It checks provider health and installed models, receives a streamed Chat Completions response, synthesizes a short Mandarin MP3, and submits that generated audio to the transcription endpoint. It is a provider-contract check, not a browser, microphone, voice-quality, or latency acceptance test.
 
@@ -60,8 +70,8 @@ curl http://localhost:8787/healthz
 If an init job failed or a model was removed, rerun it explicitly:
 
 ```bash
-docker compose --profile local-ai run --rm ollama-model
-docker compose --profile local-ai run --rm speaches-models
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai run --rm ollama-model
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai run --rm speaches-models
 ```
 
 ## Browser acceptance checklist
@@ -89,13 +99,13 @@ Open [http://localhost:3000](http://localhost:3000), then test in this order:
 Stop the stack while retaining models:
 
 ```bash
-docker compose --profile local-ai down
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai down
 ```
 
 Delete the downloaded model volumes only when you intend to download them again:
 
 ```bash
-docker compose --profile local-ai down --volumes
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai down --volumes
 ```
 
 ## Official references
