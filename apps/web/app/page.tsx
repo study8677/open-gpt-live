@@ -37,6 +37,7 @@ import {
   type RequestLifecycleRegistry
 } from "../lib/request-lifecycle";
 import { sendRaw, sendTextTurn } from "../lib/send-text-turn";
+import { retryBlockedPlayback } from "../lib/blocked-playback";
 
 interface ChatMessage {
   id: string;
@@ -1382,18 +1383,7 @@ export default function Home() {
   }
 
   async function playBlockedAudio(): Promise<void> {
-    const blocked = blockedPlaybackRef.current;
-    if (!blocked) {
-      return;
-    }
-
-    try {
-      setManualPlaybackRequestId(null);
-      await blocked.audio.play();
-      blockedPlaybackRef.current = null;
-    } catch {
-      setManualPlaybackRequestId(blocked.requestId);
-    }
+    await retryBlockedPlayback(blockedPlaybackRef, setManualPlaybackRequestId);
   }
 
   function ignorePlaybackRequest(requestId: string): void {
