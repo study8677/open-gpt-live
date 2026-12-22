@@ -43,7 +43,7 @@ import {
   type RequestLifecycleRegistry
 } from "../lib/request-lifecycle";
 import { sendRaw, sendTextTurn } from "../lib/send-text-turn";
-import { retryBlockedPlayback } from "../lib/blocked-playback";
+import { retryBlockedPlayback, startPlayback } from "../lib/blocked-playback";
 
 interface ChatMessage {
   id: string;
@@ -1386,17 +1386,12 @@ export default function Home() {
     audio.addEventListener("ended", finish, { once: true });
     audio.addEventListener("error", finish, { once: true });
 
-    try {
-      await audio.play();
-    } catch {
-      blockedPlaybackRef.current = {
-        requestId,
-        sequence: chunk.sequence,
-        audio,
-        objectUrl
-      };
-      setManualPlaybackRequestId(requestId);
-    }
+    await startPlayback(
+      { requestId, sequence: chunk.sequence, audio, objectUrl },
+      currentAudioRef,
+      blockedPlaybackRef,
+      setManualPlaybackRequestId
+    );
   }
 
   async function playBlockedAudio(): Promise<void> {
