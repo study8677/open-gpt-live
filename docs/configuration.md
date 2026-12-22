@@ -54,9 +54,10 @@ Live Mode sends 24 kHz mono PCM16 frames through the Gateway. The default Realti
 ### Local AI without cloud credentials
 
 ```bash
-cp .env.local-ai.example .env
-docker compose --profile local-ai up --build
+OPEN_GPT_LIVE_ENV_FILE=.env.local-ai.example docker compose --env-file .env.local-ai.example --profile local-ai up --build
 ```
+
+This leaves any existing `.env` untouched: `--env-file` feeds Compose interpolation and `OPEN_GPT_LIVE_ENV_FILE` selects the Gateway `env_file`. To customize local settings without overwriting `.env`, copy the example to a separate file (such as `.env.local-ai`) and pass that file to both `OPEN_GPT_LIVE_ENV_FILE` and `--env-file` (and use `node --env-file=.env.local-ai scripts/check-local-ai.mjs` for the smoke check instead of `pnpm local-ai:check`, which always reads `.env`).
 
 This experimental profile points the HTTP adapters at Ollama and Speaches. Explicit non-OpenAI HTTP base URLs may omit credentials and the adapters omit the `Authorization` header. Hosted `api.openai.com` URLs still require credentials. Realtime STT remains disabled because this profile only claims the OpenAI-compatible HTTP contracts, not the OpenAI Realtime WebSocket protocol. See [local-ai.md](local-ai.md) for models, health checks, data boundaries, and the pending real-device acceptance work.
 
