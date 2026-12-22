@@ -146,6 +146,7 @@ export default function Home() {
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectNowRef = useRef<(() => void) | null>(null);
   const pttRecordingRef = useRef<PushToTalkRecording | null>(null);
+  const pttHoldRef = useRef<number | "keyboard" | null>(null);
   const pttPermissionPendingRef = useRef(false);
   const pttStartCancelledRef = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
@@ -616,6 +617,24 @@ export default function Home() {
     }
   }
 
+  function beginPushToTalkHold(source: number | "keyboard"): void {
+    // A released hold may still be waiting for the permission promise to
+    // settle. Don't let a new hold reset that attempt's cancellation.
+    if (
+      pttHoldRef.current !== null ||
+      pttPermissionPendingRef.current ||
+      pttRecordingRef.current
+    ) return;
+    pttHoldRef.current = source;
+    void startRecording();
+  }
+
+  function endPushToTalkHold(source: number | "keyboard"): void {
+    if (pttHoldRef.current !== source) return;
+    pttHoldRef.current = null;
+    stopRecording();
+  }
+
   async function startRecording(): Promise<void> {
     const socket = socketRef.current;
     let requestedStream: MediaStream | null = null;
@@ -637,6 +656,17 @@ export default function Home() {
 
       const stream = await getAudioInputStream();
       requestedStream = stream;
+      pttPermissionPendingRef.current = false;
+      if (
+        pttStartCancelledRef.current ||
+        !connected ||
+        socketRef.current !== socket
+      ) {
+        stream.getTracks().forEach((track) => track.stop());
+        setRecordingStatus(null);
+        return;
+      }
+
       const mimeType = selectAudioMimeType();
       const requestId = createRequestId();
       const recorder = new MediaRecorder(
@@ -653,17 +683,6 @@ export default function Home() {
         cancelled: false,
         finalizing: false
       };
-
-      pttPermissionPendingRef.current = false;
-      if (
-        pttStartCancelledRef.current ||
-        !connected ||
-        socketRef.current !== socket
-      ) {
-        stream.getTracks().forEach((track) => track.stop());
-        setRecordingStatus(null);
-        return;
-      }
 
       pttRecordingRef.current = context;
       requestedStream = null;
@@ -805,6 +824,7 @@ export default function Home() {
   }
 
   function cancelPushToTalkRecording(updateUi = true): void {
+    pttHoldRef.current = null;
     pttStartCancelledRef.current = true;
     const context = pttRecordingRef.current;
     if (!context) {
@@ -1685,19 +1705,30 @@ export default function Home() {
             // The permission/recording notice can move this button under a
             // stationary pointer. Keep receiving events until actual release.
             event.currentTarget.setPointerCapture(event.pointerId);
-            void startRecording();
+            beginPushToTalkHold(event.pointerId);
           }}
           onPointerUp={(event) => {
             if (!event.isPrimary || event.button !== 0) return;
             event.preventDefault();
-            stopRecording();
+            endPushToTalkHold(event.pointerId);
           }}
           onPointerCancel={(event) => {
-            if (event.isPrimary) stopRecording();
+            if (event.isPrimary) endPushToTalkHold(event.pointerId);
           }}
           onLostPointerCapture={(event) => {
-            if (event.isPrimary) stopRecording();
+            if (event.isPrimary) endPushToTalkHold(event.pointerId);
           }}
+          onKeyDown={(event) => {
+            if (event.key !== " " || event.altKey || event.ctrlKey || event.metaKey) return;
+            event.preventDefault();
+            if (!event.repeat) beginPushToTalkHold("keyboard");
+          }}
+          onKeyUp={(event) => {
+            if (event.key !== " ") return;
+            event.preventDefault();
+            endPushToTalkHold("keyboard");
+          }}
+          onBlur={() => endPushToTalkHold("keyboard")}
         >
           {recording && !liveMode ? "Release" : "Hold to Talk"}
         </button>
