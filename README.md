@@ -50,7 +50,7 @@ pnpm demo
 2. Press and hold **Hold to Talk**. Allow the microphone, speak once, then release. If the permission prompt interrupted the press, hold the button again. Look for **[Demo] Audio received.**
 3. For hands-free input, click **Live experimental**. Stay quiet until **Voice activity** shows **idle**, then speak and pause. If no signal arrives for four seconds, check the input device and select **Retry microphone** or **Use text**.
 
-This runs the browser and Gateway on your computer. The demo uses a fixed transcript and reply, plus a WAV chime. It makes no model calls. Its timings reflect the simulation. Check [demo health](http://127.0.0.1:8799/healthz) if the page cannot connect.
+This runs the browser and Gateway on your computer. The demo uses a fixed transcript and reply, plus a WAV chime. It makes no model calls. Its timings reflect the simulation. Check [demo health](http://127.0.0.1:8799/healthz) if the page cannot connect. A healthy demo response returns JSON with `status: "ok"` and `demo: true` (along with live `uptimeSeconds` and `connections` counts). If the Gateway is healthy but the page still shows disconnected, open the documented browser address ([http://127.0.0.1:3399](http://127.0.0.1:3399)). Sending a short typed message and hearing the chime checks playback without granting microphone access.
 
 ### Talk to a real model
 
