@@ -21,6 +21,7 @@
   <a href="docs/protocol.md">Protocol</a> ·
   <a href="docs/configuration.md">Configuration</a> ·
   <a href="docs/deployment.md">Deployment</a> ·
+  <a href="docs/benchmark-report-template.md">Benchmarks</a> ·
   <a href="TODO.md">Roadmap</a> ·
   <a href="https://github.com/study8677/open-gpt-live/discussions">Discussions</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
