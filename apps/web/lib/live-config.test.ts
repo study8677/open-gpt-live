@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_VAD_CONFIG, resolveVadConfig } from "./live-config";
+import {
+  DEFAULT_VAD_CONFIG,
+  normalizeStartDebounceMs,
+  resolveVadConfig
+} from "./live-config";
 
 describe("resolveVadConfig", () => {
   it("uses the verified defaults when public values are absent", () => {
@@ -69,5 +73,52 @@ describe("resolveVadConfig", () => {
     expect(config.speechThreshold).toBe(DEFAULT_VAD_CONFIG.speechThreshold);
     expect(config.silenceThreshold).toBeLessThan(config.speechThreshold);
     expect(config.preRollMs).toBe(300);
+  });
+
+  it("falls back to the default debounce when start debounce reaches or exceeds max turn", () => {
+    expect(
+      resolveVadConfig({
+        startDebounceMs: "2000",
+        maxTurnMs: "1000"
+      })
+    ).toMatchObject({
+      startDebounceMs: DEFAULT_VAD_CONFIG.startDebounceMs,
+      maxTurnMs: 1_000
+    });
+
+    expect(
+      resolveVadConfig({
+        startDebounceMs: "1000",
+        maxTurnMs: "1000"
+      })
+    ).toMatchObject({
+      startDebounceMs: DEFAULT_VAD_CONFIG.startDebounceMs,
+      maxTurnMs: 1_000
+    });
+
+    expect(
+      resolveVadConfig({
+        startDebounceMs: "999",
+        maxTurnMs: "1000"
+      })
+    ).toMatchObject({
+      startDebounceMs: 999,
+      maxTurnMs: 1_000
+    });
+  });
+});
+
+describe("normalizeStartDebounceMs", () => {
+  it("preserves debounce strictly below maxTurnMs and bounds direct sub-default limits", () => {
+    expect(normalizeStartDebounceMs(160, 30_000)).toBe(160);
+    expect(normalizeStartDebounceMs(999, 1_000)).toBe(999);
+    expect(normalizeStartDebounceMs(1_000, 1_000)).toBe(
+      DEFAULT_VAD_CONFIG.startDebounceMs
+    );
+    expect(normalizeStartDebounceMs(2_000, 1_000)).toBe(
+      DEFAULT_VAD_CONFIG.startDebounceMs
+    );
+    expect(normalizeStartDebounceMs(120, 100)).toBe(99);
+    expect(normalizeStartDebounceMs(0, 0)).toBe(0);
   });
 });
