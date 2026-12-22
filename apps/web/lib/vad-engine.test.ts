@@ -170,6 +170,59 @@ describe("AdaptiveVadEngine", () => {
     ]);
   });
 
+  it("discards pending debounce time when suppression begins midway through a speech candidate", () => {
+    const harness = createHarness();
+    calibrate(harness);
+
+    const candidate = harness.frame(0.05, { advanceMs: 50 });
+    expect(harness.now).toBe(300);
+    expect(candidate.event).toBeUndefined();
+    expect(candidate.snapshot.state).toBe("speech_candidate");
+
+    const suppressedStart = harness.frame(0.05, {
+      advanceMs: 100,
+      suppressStartsUntil: 600
+    });
+    expect(harness.now).toBe(400);
+    expect(suppressedStart.event).toBeUndefined();
+    expect(suppressedStart.snapshot.state).toBe("idle");
+
+    const stillSuppressed = harness.frame(0.05, {
+      advanceMs: 199,
+      suppressStartsUntil: 600
+    });
+    expect(harness.now).toBe(599);
+    expect(stillSuppressed.event).toBeUndefined();
+    expect(stillSuppressed.snapshot.state).toBe("idle");
+
+    const freshCandidate = harness.frame(0.05, {
+      advanceMs: 1,
+      suppressStartsUntil: 600
+    });
+    expect(harness.now).toBe(600);
+    expect(freshCandidate.event).toBeUndefined();
+    expect(freshCandidate.snapshot.state).toBe("speech_candidate");
+
+    const beforeDebounce = harness.frame(0.05, {
+      advanceMs: 149,
+      suppressStartsUntil: 600
+    });
+    expect(harness.now).toBe(749);
+    expect(beforeDebounce.event).toBeUndefined();
+    expect(beforeDebounce.snapshot.state).toBe("speech_candidate");
+
+    const started = harness.frame(0.05, {
+      advanceMs: 1,
+      suppressStartsUntil: 600
+    });
+    expect(harness.now).toBe(750);
+    expect(started.event).toEqual({
+      type: "speech_start",
+      startedAt: 600
+    });
+    expect(started.snapshot.state).toBe("speaking");
+  });
+
   it("recovers from a gradual device noise change without polluting the baseline during speech", () => {
     const harness = createHarness();
     calibrate(harness, 0.003);
