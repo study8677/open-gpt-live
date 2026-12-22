@@ -51,3 +51,22 @@ test("reports the source line and target for missing files and images", () => {
     "docs/nested/page.md:2 → broken.png (missing local target)"
   ]);
 });
+
+test("ignores links inside single-line and multiline HTML comments while keeping line numbers", () => {
+  const root = fixture({
+    "README.md": [
+      "[before](missing-before.md)",
+      "<!-- [commented](missing-single.md) -->",
+      "<!--",
+      "[commented-multi](missing-multi.md)",
+      "![commented-img](missing-img.png)",
+      "-->",
+      "[after](missing-after.md)"
+    ].join("\n")
+  });
+  const errors = checkLinks(root).map((line) => line.replaceAll("\\", "/"));
+  expect(errors).toEqual([
+    "README.md:1 → missing-before.md (missing local target)",
+    "README.md:7 → missing-after.md (missing local target)"
+  ]);
+});

@@ -19,17 +19,38 @@ function* documents(root, dir = root) {
 
 function* links(markdown) {
   let fence;
+  let inComment = false;
   for (const [index, raw] of markdown.split(/\r?\n/).entries()) {
     const marker = raw.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
     if (fence) {
       if (marker?.startsWith(fence) && raw.trim() === marker) fence = undefined;
       continue;
     }
-    if (marker) {
+    if (marker && !inComment) {
       fence = marker;
       continue;
     }
-    const line = raw.replace(/(`+).*?\1/g, "");
+    // Strip single-line and multiline HTML comments while preserving line numbers.
+    let line = "";
+    let rest = raw;
+    while (rest.length > 0) {
+      if (inComment) {
+        const end = rest.indexOf("-->");
+        if (end === -1) break;
+        inComment = false;
+        rest = rest.slice(end + 3);
+      } else {
+        const start = rest.indexOf("<!--");
+        if (start === -1) {
+          line += rest;
+          break;
+        }
+        line += rest.slice(0, start);
+        inComment = true;
+        rest = rest.slice(start + 4);
+      }
+    }
+    line = line.replace(/(`+).*?\1/g, "");
     // Inline Markdown links/images, reference definitions and HTML links/images.
     for (const match of line.matchAll(/(?:\]\(\s*|^\s*\[[^\]]+\]:\s*)(?:<([^>]+)>|((?:[^\s()]|\([^()]*\))+))|<(?:a|img)\b[^>]*?\b(?:href|src)=["']([^"']+)["']/gi)) {
       yield { line: index + 1, target: match[1] ?? match[2] ?? match[3] };
