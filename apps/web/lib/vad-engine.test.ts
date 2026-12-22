@@ -209,7 +209,7 @@ describe("AdaptiveVadEngine", () => {
   it("cancels explicitly from speaking and pause without losing calibration or leaking a delayed end", () => {
     for (const enterState of ["speaking", "pause"] as const) {
       const harness = createHarness();
-      calibrate(harness, 0.004);
+      calibrate(harness, 0.007);
       const calibratedFloor = harness.engine.getSnapshot().noiseFloor;
 
       const starts = harness.repeat(0.05, 5);
