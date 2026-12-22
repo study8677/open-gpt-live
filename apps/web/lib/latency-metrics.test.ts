@@ -64,4 +64,49 @@ describe("latency metrics", () => {
       sttFinalMs: 80
     });
   });
+
+  it.each([
+    {
+      name: "equal timestamps round to measured 0 ms",
+      start: 200,
+      end: 200,
+      expected: 0
+    },
+    {
+      name: "positive sub-millisecond interval (<0.5 ms) rounds to 0 ms",
+      start: 200,
+      end: 200.4,
+      expected: 0
+    },
+    {
+      name: "ordinary fractional interval rounds up at >=0.5 ms",
+      start: 200,
+      end: 200.6,
+      expected: 1
+    },
+    {
+      name: "backwards end time is unavailable (undefined)",
+      start: 200,
+      end: 199,
+      expected: undefined
+    },
+    {
+      name: "missing end time is unavailable (undefined)",
+      start: 200,
+      end: undefined,
+      expected: undefined
+    }
+  ])("distinguishes zero vs unavailable latency: $name", ({ start, end, expected }) => {
+    const registry: LatencyRegistry = new Map();
+    beginLatencyRequest(registry, "boundary-case", "live", 50);
+    markLatency(registry, "boundary-case", "speechStartedAt", start);
+    if (end !== undefined) {
+      markLatency(registry, "boundary-case", "firstPartialAt", end);
+    }
+    const snapshot = markLatency(registry, "boundary-case", "firstLlmDeltaAt", 350);
+
+    expect(snapshot?.sttFirstPartialMs).toBe(expected);
+    // An unavailable or 0 ms STT metric must not erase a valid LLM latency measurement.
+    expect(snapshot?.llmFirstDeltaMs).toBe(300);
+  });
 });
