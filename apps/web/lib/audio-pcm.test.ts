@@ -197,3 +197,42 @@ describe("88.2 kHz batch continuity", () => {
     expect(new Int16Array(frames44k[1].pcm)).toEqual(expected44k.subarray(1_200, 2_400));
   });
 });
+
+describe("PCM16 clipping and signed-endpoint parity", () => {
+  const PATTERN = [-2, -1, -0.5, 0, 0.5, 1, 2, 0];
+  const EXPECTED_CYCLE = [-32768, -32768, -16384, 0, 16384, 32767, 32767, 0];
+  const FRAME_SAMPLES = 1_200;
+
+  // Duplicate each sample so 48 kHz -> 24 kHz linear resampling selects every pattern value exactly.
+  const input48k = Float32Array.from({ length: FRAME_SAMPLES * 2 }, (_, index) => {
+    return PATTERN[Math.floor(index / 2) % PATTERN.length];
+  });
+  const expectedPcm = Int16Array.from(
+    { length: FRAME_SAMPLES },
+    (_, index) => EXPECTED_CYCLE[index % EXPECTED_CYCLE.length]
+  );
+
+  it("clips and scales endpoints and midpoints identically in both paths", () => {
+    const fallbackPcm = runFallbackResampler(input48k, 48_000, input48k.length);
+    const workletMessages = runWorkletResampler(input48k, 48_000, input48k.length);
+
+    expect(workletMessages).toHaveLength(1);
+    const workletPcm = new Int16Array(workletMessages[0].pcm);
+
+    expect(fallbackPcm).toHaveLength(FRAME_SAMPLES);
+    expect(workletPcm).toHaveLength(FRAME_SAMPLES);
+    expect(fallbackPcm).toEqual(expectedPcm);
+    expect(workletPcm).toEqual(expectedPcm);
+    expect(workletPcm).toEqual(fallbackPcm);
+  });
+
+  it("computes worklet RMS from clipped samples", () => {
+    const workletMessages = runWorkletResampler(input48k, 48_000, input48k.length);
+
+    expect(workletMessages).toHaveLength(1);
+    expect(workletMessages[0].sampleRate).toBe(24_000);
+    // Clipped squares per 8-sample cycle: 1 + 1 + 0.25 + 0 + 0.25 + 1 + 1 + 0 = 4.5 -> sqrt(4.5 / 8) = 0.75.
+    expect(workletMessages[0].rms).toBe(0.75);
+  });
+});
+
