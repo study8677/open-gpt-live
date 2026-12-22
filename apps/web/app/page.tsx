@@ -1653,7 +1653,7 @@ export default function Home() {
             Use text
           </button>
         </div>
-      ) : micError ? <p className="error">{micError}</p> : null}
+      ) : micError ? <p className="error" role="alert">{micError}</p> : null}
       {error ? <p className="error">{error}</p> : null}
 
       <form
