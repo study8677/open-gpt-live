@@ -28,7 +28,10 @@ class OpenGptLiveVadProcessor extends AudioWorkletProcessor {
       this.resamplePosition += this.resampleRatio;
     }
 
-    const consumed = Math.floor(this.resamplePosition);
+    const consumed = Math.min(
+      Math.floor(this.resamplePosition),
+      this.pendingInput.length
+    );
     if (consumed > 0) {
       this.pendingInput = this.pendingInput.slice(consumed);
       this.resamplePosition -= consumed;
