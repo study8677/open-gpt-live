@@ -45,6 +45,10 @@ try {
       return play.call(this);
     };
     navigator.mediaDevices.getUserMedia = async () => {
+      smoke.permissionCalls = (smoke.permissionCalls ?? 0) + 1;
+      if (smoke.defer) {
+        await new Promise((resolve) => { smoke.resolvePermission = resolve; });
+      }
       if (smoke.deny) throw new DOMException("Denied", "NotAllowedError");
       const context = new AudioContext();
       await context.resume();
@@ -104,8 +108,49 @@ try {
   assert.ok(formats.has("audio/webm;codecs=opus"));
   console.log("PASS push-to-talk and release");
 
-  await liveTurn();
+
+  await hold.focus();
+  const calls = await page.evaluate(() => window.smoke.permissionCalls);
+  await page.keyboard.down("Space");
+  await page.getByText("Recording...", { exact: true }).waitFor();
+  await page.keyboard.down("Space"); // repeat
+  await page.evaluate(() => window.smoke.pulse());
+  await page.waitForTimeout(1050);
+  await page.keyboard.up("Space");
   await waitForPlayback(3);
+  await tracksReleased();
+  assert.equal(await page.evaluate(() => window.smoke.permissionCalls), calls + 1);
+
+  // Lose focus before permission settles, then attempt a second hold before
+  // the first resolves. Neither attempt should leave capture running.
+  await page.evaluate(() => { window.smoke.defer = true; });
+  await hold.focus();
+  await page.keyboard.down("Space");
+  await page.getByText("Requesting microphone permission...", { exact: true }).waitFor();
+  const composer = page.getByRole("textbox");
+  await composer.focus();
+  await page.keyboard.up("Space");
+  await page.keyboard.type("two words");
+  assert.equal(await composer.inputValue(), "two words");
+  await composer.fill("");
+  await hold.focus();
+  await page.keyboard.down("Space");
+  assert.equal(await page.evaluate(() => window.smoke.permissionCalls), calls + 2);
+  const oldTrackCount = await page.evaluate(() => window.smoke.tracks.length);
+  await page.evaluate(() => {
+    window.smoke.defer = false;
+    window.smoke.resolvePermission();
+  });
+  await page.waitForFunction((old) => {
+    const tracks = window.smoke.tracks;
+    return tracks.length === old + 1 && tracks.at(-1).readyState === "ended";
+  }, oldTrackCount);
+  assert.equal(await page.getByText("Recording...", { exact: true }).count(), 0);
+  await page.keyboard.up("Space");
+  console.log("PASS keyboard hold, repeat, focus loss, late permission and composer Space");
+
+  await liveTurn();
+  await waitForPlayback(4);
   assert.ok(formats.has("audio/pcm;rate=24000"));
   const session = page.locator(".meta span").nth(1);
   const oldSession = await session.innerText();
@@ -116,7 +161,7 @@ try {
     return document.querySelector(".status.connected") && id && id !== old && !id.includes("pending");
   }, oldSession);
   await liveTurn();
-  await waitForPlayback(4);
+  await waitForPlayback(5);
   await button("Live on").click();
   await tracksReleased();
   const paths = await page.evaluate(() => [window.smoke.worklets, window.smoke.fallbacks]);
@@ -134,21 +179,21 @@ try {
   };
   await silentStart();
   await liveTurn("Retry microphone");
-  await waitForPlayback(5);
+  await waitForPlayback(6);
   await button("Live on").click();
   await tracksReleased();
   await silentStart();
   await button("Use text").click();
   assert.equal(await page.getByRole("textbox").evaluate((el) => el === document.activeElement), true);
   await textTurn();
-  await waitForPlayback(6);
+  await waitForPlayback(7);
   console.log("PASS silent input, capture release, microphone retry and text recovery");
 
   await page.evaluate(() => { window.smoke.deny = true; });
   await hold.click();
   await page.getByText(/Microphone permission was denied/).waitFor();
   await textTurn();
-  await waitForPlayback(7);
+  await waitForPlayback(8);
   console.log("PASS simulated permission denial and text fallback");
   console.log("Firefox", browser.version(), "synthetic media only", [...formats]);
 } finally {

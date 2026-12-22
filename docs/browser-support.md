@@ -47,6 +47,11 @@ status notice moved the button down, causing a pointer-leave event that
 cancelled capture before release. The button now captures the pointer
 through release or cancellation.
 
+With the **Hold to Talk** button focused, press and hold Space to record and
+release it to finish. Moving focus away also releases the hold. If you release
+or move focus before microphone permission resolves, that hold won't start
+recording. Space still types normally in the message composer.
+
 ### Reproduce without a provider key
 
 Start `pnpm demo` from an installed checkout. In a second terminal at the
