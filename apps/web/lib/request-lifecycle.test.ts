@@ -37,4 +37,59 @@ describe("request lifecycle", () => {
     expect(cancelActiveRequests(registry, 3)).toEqual(["active"]);
     expect(canAcceptRequestEvent(registry, "active")).toBe(false);
   });
+
+  it("keeps finished entries at 200 and prunes the oldest completed entry on insertion 201", () => {
+    const registry: RequestLifecycleRegistry = new Map();
+    beginRequest(registry, "completed-0", "recording", 0);
+    settleRequest(registry, "completed-0", "completed", 1);
+
+    for (let i = 1; i < 200; i += 1) {
+      beginRequest(registry, `active-${i}`, "recording", i);
+    }
+
+    expect(registry.size).toBe(200);
+    expect(registry.has("completed-0")).toBe(true);
+
+    beginRequest(registry, "active-200", "recording", 200);
+    expect(registry.size).toBe(200);
+    expect(registry.has("completed-0")).toBe(false);
+    expect(canAcceptRequestEvent(registry, "active-1")).toBe(true);
+    expect(transitionRequest(registry, "active-1", "transcribing", 201)).toBe(true);
+  });
+
+  it("prunes a cancelled entry on insertion 201 while keeping active requests", () => {
+    const registry: RequestLifecycleRegistry = new Map();
+    beginRequest(registry, "active-0", "recording", 0);
+    beginRequest(registry, "cancelled-1", "recording", 1);
+    settleRequest(registry, "cancelled-1", "cancelled", 2);
+
+    for (let i = 2; i < 200; i += 1) {
+      beginRequest(registry, `active-${i}`, "recording", i);
+    }
+
+    expect(registry.size).toBe(200);
+    expect(registry.has("cancelled-1")).toBe(true);
+
+    beginRequest(registry, "active-200", "recording", 200);
+    expect(registry.size).toBe(200);
+    expect(registry.has("cancelled-1")).toBe(false);
+    expect(canAcceptRequestEvent(registry, "active-0")).toBe(true);
+    expect(transitionRequest(registry, "active-0", "responding", 201)).toBe(true);
+  });
+
+  it("does not evict active entries at 201 until a request settles", () => {
+    const registry: RequestLifecycleRegistry = new Map();
+    for (let i = 0; i < 201; i += 1) {
+      beginRequest(registry, `active-${i}`, "recording", i);
+    }
+
+    expect(registry.size).toBe(201);
+    expect(canAcceptRequestEvent(registry, "active-0")).toBe(true);
+
+    settleRequest(registry, "active-0", "completed", 300);
+    expect(registry.size).toBe(200);
+    expect(registry.has("active-0")).toBe(false);
+    expect(canAcceptRequestEvent(registry, "active-1")).toBe(true);
+    expect(transitionRequest(registry, "active-1", "playing", 301)).toBe(true);
+  });
 });
