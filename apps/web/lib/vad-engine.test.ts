@@ -292,4 +292,75 @@ describe("AdaptiveVadEngine", () => {
       expect(harness.engine.getSnapshot().state).toBe("speaking");
     }
   });
+
+  it("normalizes start debounce reaching or exceeding max turn duration while preserving defaults and cancellation", () => {
+    const runContinuousSpeech = (
+      overrides: Partial<VadConfig>,
+      frameCount: number
+    ) => {
+      const engine = new AdaptiveVadEngine({
+        ...DEFAULT_VAD_CONFIG,
+        adaptiveEnabled: false,
+        ...overrides
+      });
+      engine.reset(0);
+      const events: Array<{ event: SpeechDetectorEvent; at: number }> = [];
+      for (let index = 1; index <= frameCount; index += 1) {
+        const at = index * 20;
+        const result = engine.processFrame({
+          rms: 0.1,
+          now: at,
+          playbackActive: false,
+          suppressStartsUntil: 0
+        });
+        if (result.event) {
+          events.push({ event: result.event, at });
+        }
+      }
+      return { engine, events };
+    };
+
+    // Greater-than and equality boundaries both fall back to the default 160 ms debounce.
+    for (const startDebounceMs of [2_000, 1_000]) {
+      const { events } = runContinuousSpeech(
+        { startDebounceMs, maxTurnMs: 1_000 },
+        60
+      );
+      expect(events).toEqual([
+        { event: { type: "speech_start", startedAt: 20 }, at: 180 },
+        {
+          event: { type: "speech_end", endedAt: 1_020, reason: "max_duration" },
+          at: 1_020
+        },
+        // Continuous speech after max_duration starts a new turn after the same 160 ms debounce.
+        { event: { type: "speech_start", startedAt: 1_040 }, at: 1_200 }
+      ]);
+    }
+
+    // Ordinary defaults start after 160 ms and keep speaking past 1 s.
+    const defaults = runContinuousSpeech({}, 60);
+    expect(defaults.events).toEqual([
+      { event: { type: "speech_start", startedAt: 20 }, at: 180 }
+    ]);
+    expect(defaults.engine.isTurnActive()).toBe(true);
+
+    // Explicit cancellation after a normalized start still resets cleanly.
+    const cancelled = runContinuousSpeech(
+      { startDebounceMs: 2_000, maxTurnMs: 1_000 },
+      12
+    );
+    expect(cancelled.events).toEqual([
+      { event: { type: "speech_start", startedAt: 20 }, at: 180 }
+    ]);
+    expect(cancelled.engine.cancelTurn(240).state).toBe("idle");
+    expect(cancelled.engine.isTurnActive()).toBe(false);
+    expect(
+      cancelled.engine.processFrame({
+        rms: 0.001,
+        now: 1_500,
+        playbackActive: false,
+        suppressStartsUntil: 0
+      }).event
+    ).toBeUndefined();
+  });
 });

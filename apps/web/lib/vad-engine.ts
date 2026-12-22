@@ -1,4 +1,4 @@
-import type { VadConfig } from "./live-config";
+import { normalizeStartDebounceMs, type VadConfig } from "./live-config";
 
 export type VadState =
   | "calibrating"
@@ -47,6 +47,7 @@ export interface SpeechDetector {
 }
 
 export class AdaptiveVadEngine implements SpeechDetector {
+  private readonly startDebounceMs: number;
   private state: VadState;
   private noiseFloor: number;
   private calibrationStartedAt = 0;
@@ -59,6 +60,10 @@ export class AdaptiveVadEngine implements SpeechDetector {
   private snapshot: VadSnapshot;
 
   constructor(private readonly config: VadConfig) {
+    this.startDebounceMs = normalizeStartDebounceMs(
+      config.startDebounceMs,
+      config.maxTurnMs
+    );
     this.state = config.adaptiveEnabled ? "calibrating" : "idle";
     this.noiseFloor = config.dynamicSpeechMin / config.speechNoiseMultiplier;
     this.snapshot = this.createSnapshot(0, 0, false);
@@ -146,7 +151,7 @@ export class AdaptiveVadEngine implements SpeechDetector {
         return this.result(rms, now, frame.playbackActive);
       }
 
-      if (now - this.candidateStartedAt >= this.config.startDebounceMs) {
+      if (now - this.candidateStartedAt >= this.startDebounceMs) {
         const startedAt = this.candidateStartedAt;
         this.state = "speaking";
         this.turnStartedAt = startedAt;

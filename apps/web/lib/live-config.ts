@@ -116,6 +116,18 @@ export function resolveVadConfig(
     250,
     5_000
   );
+  const maxTurnMs = readNumber(
+    environment.maxTurnMs,
+    DEFAULT_VAD_CONFIG.maxTurnMs,
+    1_000,
+    120_000
+  );
+  const requestedStartDebounceMs = readNumber(
+    environment.startDebounceMs,
+    DEFAULT_VAD_CONFIG.startDebounceMs,
+    0,
+    2_000
+  );
   const boundedDynamicSilenceMin = Math.min(
     dynamicSilenceMin,
     dynamicSpeechMax * 0.9
@@ -161,11 +173,10 @@ export function resolveVadConfig(
     speechThreshold,
     // Hysteresis only works when the silence threshold is below speech start.
     silenceThreshold: Math.min(requestedSilenceThreshold, speechThreshold * 0.9),
-    startDebounceMs: readNumber(
-      environment.startDebounceMs,
-      DEFAULT_VAD_CONFIG.startDebounceMs,
-      0,
-      2_000
+    // Debounce must finish before maxTurnMs so turns do not expire immediately on start.
+    startDebounceMs: normalizeStartDebounceMs(
+      requestedStartDebounceMs,
+      maxTurnMs
     ),
     minimumSpeechMs: readNumber(
       environment.minimumSpeechMs,
@@ -174,12 +185,7 @@ export function resolveVadConfig(
       5_000
     ),
     hangoverMs,
-    maxTurnMs: readNumber(
-      environment.maxTurnMs,
-      DEFAULT_VAD_CONFIG.maxTurnMs,
-      1_000,
-      120_000
-    ),
+    maxTurnMs,
     // The delayed recording stream must catch up before the VAD hangover ends.
     preRollMs: Math.min(
       readNumber(
@@ -203,6 +209,24 @@ export function resolveVadConfig(
       5_000
     )
   };
+}
+
+/**
+ * Keep speech-start debounce strictly below maxTurnMs so a turn cannot
+ * exceed its configured maximum duration before it is emitted.
+ */
+export function normalizeStartDebounceMs(
+  startDebounceMs: number,
+  maxTurnMs: number
+): number {
+  if (startDebounceMs < maxTurnMs) {
+    return startDebounceMs;
+  }
+
+  return Math.min(
+    DEFAULT_VAD_CONFIG.startDebounceMs,
+    Math.max(0, maxTurnMs - 1)
+  );
 }
 
 function readBoolean(value: string | undefined, fallback: boolean): boolean {
