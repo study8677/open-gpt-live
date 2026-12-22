@@ -363,4 +363,42 @@ describe("AdaptiveVadEngine", () => {
       }).event
     ).toBeUndefined();
   });
+
+  it("discards pending debounce time when suppression begins midway through a speech candidate", () => {
+    const harness = createHarness({ startDebounceMs: 150 });
+    calibrate(harness); // Ends at t = 250ms, state = idle.
+
+    // Speech candidate starts at t = 300ms (debounce would finish at 450ms).
+    const firstCandidate = harness.frame(0.05, { advanceMs: 50 });
+    expect(harness.now).toBe(300);
+    expect(firstCandidate.event).toBeUndefined();
+    expect(firstCandidate.snapshot.state).toBe("speech_candidate");
+
+    // Suppression starts at t = 400ms and lasts through 599ms (until = 600ms).
+    const suppressedStart = harness.frame(0.05, { advanceMs: 100, suppressStartsUntil: 600 });
+    expect(harness.now).toBe(400);
+    expect(suppressedStart.event).toBeUndefined();
+    expect(suppressedStart.snapshot.state).toBe("idle");
+
+    const suppressedEnd = harness.frame(0.05, { advanceMs: 199, suppressStartsUntil: 600 });
+    expect(harness.now).toBe(599);
+    expect(suppressedEnd.event).toBeUndefined();
+    expect(suppressedEnd.snapshot.state).toBe("idle");
+
+    // Fresh speech candidate at t = 600ms must run the full 150ms debounce.
+    const freshCandidate = harness.frame(0.05, { advanceMs: 1, suppressStartsUntil: 600 });
+    expect(harness.now).toBe(600);
+    expect(freshCandidate.event).toBeUndefined();
+    expect(freshCandidate.snapshot.state).toBe("speech_candidate");
+
+    const beforeDebounce = harness.frame(0.05, { advanceMs: 149, suppressStartsUntil: 600 });
+    expect(harness.now).toBe(749);
+    expect(beforeDebounce.event).toBeUndefined();
+    expect(beforeDebounce.snapshot.state).toBe("speech_candidate");
+
+    const atDebounce = harness.frame(0.05, { advanceMs: 1, suppressStartsUntil: 600 });
+    expect(harness.now).toBe(750);
+    expect(atDebounce.event).toEqual({ type: "speech_start", startedAt: 600 });
+    expect(atDebounce.snapshot.state).toBe("speaking");
+  });
 });
