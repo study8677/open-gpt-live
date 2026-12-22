@@ -47,9 +47,9 @@ pnpm build
 
 `pnpm docs:check` checks local Markdown links and images in root Markdown
 files, `docs/` and `.github/`. It also reads HTML links and images. It skips
-code examples, external URLs and heading fragments. A failure shows the
-source file, line number and destination. Run it offline or as part of
-`pnpm check` and CI.
+code examples, HTML comments, external URLs and heading fragments. A failure
+shows the source file, line number and destination. Run it offline or as part
+of `pnpm check` and CI.
 
 ## Repository map
 

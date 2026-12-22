@@ -51,3 +51,46 @@ test("reports the source line and target for missing files and images", () => {
     "docs/nested/page.md:2 → broken.png (missing local target)"
   ]);
 });
+
+test("ignores single-line and multiline comments without hiding visible destinations", () => {
+  const root = fixture({
+    "README.md": [
+      "[before](before.md) <!-- [hidden](hidden.md) --> [after](after.md)",
+      "<!-- [hidden](hidden-again.md)",
+      "[ref]: hidden-reference.md",
+      "<img src='hidden.png'>",
+      "~~~md",
+      "--> ![visible](visible.png)",
+      "<!-- [hidden](first.md) --> <!-- [hidden](second.md) --> [ref]: visible-reference.md",
+      "[last](last.md)",
+      "<!-- [hidden](unfinished.md)"
+    ].join("\n")
+  });
+  expect(checkLinks(root)).toEqual([
+    "README.md:1 → before.md (missing local target)",
+    "README.md:1 → after.md (missing local target)",
+    "README.md:6 → visible.png (missing local target)",
+    "README.md:7 → visible-reference.md (missing local target)",
+    "README.md:8 → last.md (missing local target)"
+  ]);
+});
+
+test("comment markers in inline and fenced code do not hide subsequent links", () => {
+  const root = fixture({
+    "README.md": [
+      "`<!-- [hidden](inline.md)` [visible](first.md)",
+      "~~~md",
+      "<!-- [hidden](fenced.md)",
+      "~~~",
+      "![visible](second.png)",
+      "[ref]: third.md",
+      "<!-- ` --> [visible](fourth.md) `"
+    ].join("\n")
+  });
+  expect(checkLinks(root)).toEqual([
+    "README.md:1 → first.md (missing local target)",
+    "README.md:5 → second.png (missing local target)",
+    "README.md:6 → third.md (missing local target)",
+    "README.md:7 → fourth.md (missing local target)"
+  ]);
+});
