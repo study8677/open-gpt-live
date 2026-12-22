@@ -31,7 +31,7 @@ export class StreamingPcm16Resampler {
       this.position += this.ratio;
     }
 
-    const consumed = Math.floor(this.position);
+    const consumed = Math.min(Math.floor(this.position), this.pending.length);
     if (consumed > 0) {
       this.pending = this.pending.slice(consumed);
       this.position -= consumed;

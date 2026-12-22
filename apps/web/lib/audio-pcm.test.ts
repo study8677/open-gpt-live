@@ -1,8 +1,89 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import {
   Pcm16FrameBuffer,
   StreamingPcm16Resampler
 } from "./audio-pcm";
+
+const WORKLET_SOURCE = readFileSync(
+  resolve(dirname(fileURLToPath(import.meta.url)), "../public/vad-worklet.js"),
+  "utf8"
+);
+
+function concatInt16(chunks: Int16Array[]): Int16Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const merged = new Int16Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}
+
+function runFallbackResampler(
+  input: Float32Array,
+  inputSampleRate: number,
+  batchSize: number
+): Int16Array {
+  const resampler = new StreamingPcm16Resampler(inputSampleRate);
+  const chunks: Int16Array[] = [];
+  for (let offset = 0; offset < input.length; offset += batchSize) {
+    chunks.push(resampler.push(input.subarray(offset, offset + batchSize)));
+  }
+  return concatInt16(chunks);
+}
+
+interface WorkletMessage {
+  rms: number;
+  pcm: ArrayBuffer;
+  sampleRate: number;
+}
+
+function runWorkletResampler(
+  input: Float32Array,
+  inputSampleRate: number,
+  batchSize: number
+): WorkletMessage[] {
+  const messages: WorkletMessage[] = [];
+  let ProcessorClass:
+    | (new () => { process: (inputs: Float32Array[][]) => boolean })
+    | undefined;
+
+  class FakeAudioWorkletProcessor {
+    port = {
+      postMessage: (message: WorkletMessage) => {
+        messages.push(message);
+      }
+    };
+  }
+
+  runInNewContext(WORKLET_SOURCE, {
+    AudioWorkletProcessor: FakeAudioWorkletProcessor,
+    Int16Array,
+    Math,
+    sampleRate: inputSampleRate,
+    registerProcessor: (
+      _name: string,
+      ctor: new () => { process: (inputs: Float32Array[][]) => boolean }
+    ) => {
+      ProcessorClass = ctor;
+    }
+  });
+
+  if (!ProcessorClass) {
+    throw new Error("Expected vad-worklet.js to register a processor");
+  }
+
+  const processor = new ProcessorClass();
+  for (let offset = 0; offset < input.length; offset += batchSize) {
+    processor.process([[input.subarray(offset, offset + batchSize)]]);
+  }
+  return messages;
+}
 
 describe("StreamingPcm16Resampler", () => {
   it("converts 48 kHz float audio to 24 kHz PCM16", () => {
@@ -52,5 +133,67 @@ describe("Pcm16FrameBuffer", () => {
     expect(frames[0]).toEqual(
       Int16Array.from({ length: 1_200 }, (_, index) => index < 600 ? 2 : 3)
     );
+  });
+});
+
+describe("88.2 kHz batch continuity", () => {
+  const input = Float32Array.from(
+    { length: 16_384 },
+    (_, index) => Math.sin((index / 88_200) * Math.PI * 2 * 440) * 0.5
+  );
+
+  it("matches one-shot, 128-sample, and 2,048-sample output in StreamingPcm16Resampler", () => {
+    const oneShot = runFallbackResampler(input, 88_200, input.length);
+    const batch128 = runFallbackResampler(input, 88_200, 128);
+    const batch2048 = runFallbackResampler(input, 88_200, 2_048);
+
+    expect(oneShot.length).toBe(4_458);
+    expect(batch128).toEqual(oneShot);
+    expect(batch2048).toEqual(oneShot);
+  });
+
+  it("matches one-shot, 128-sample, and 2,048-sample 50ms frames in OpenGptLiveVadProcessor", () => {
+    const oneShot = runWorkletResampler(input, 88_200, input.length);
+    const batch128 = runWorkletResampler(input, 88_200, 128);
+    const batch2048 = runWorkletResampler(input, 88_200, 2_048);
+
+    expect(oneShot).toHaveLength(3);
+    expect(batch128).toHaveLength(3);
+    expect(batch2048).toHaveLength(3);
+    for (const messages of [oneShot, batch128, batch2048]) {
+      for (const message of messages) {
+        expect(message.sampleRate).toBe(24_000);
+        expect(new Int16Array(message.pcm)).toHaveLength(1_200);
+      }
+    }
+
+    const oneShotPcm = concatInt16(oneShot.map((m) => new Int16Array(m.pcm)));
+    const batch128Pcm = concatInt16(batch128.map((m) => new Int16Array(m.pcm)));
+    const batch2048Pcm = concatInt16(batch2048.map((m) => new Int16Array(m.pcm)));
+
+    expect(batch128Pcm).toEqual(oneShotPcm);
+    expect(batch2048Pcm).toEqual(oneShotPcm);
+  });
+
+  it("preserves 44.1 kHz and 48 kHz 50ms framing across batches", () => {
+    const input48k = Float32Array.from(
+      { length: 4_800 },
+      (_, index) => Math.sin((index / 48_000) * Math.PI * 2 * 440) * 0.5
+    );
+    const frames48k = runWorkletResampler(input48k, 48_000, 128);
+    expect(frames48k).toHaveLength(2);
+    expect(concatInt16(frames48k.map((m) => new Int16Array(m.pcm)))).toEqual(
+      runFallbackResampler(input48k, 48_000, 128)
+    );
+
+    const input44k = Float32Array.from(
+      { length: 4_410 },
+      (_, index) => Math.sin((index / 44_100) * Math.PI * 2 * 440) * 0.5
+    );
+    const frames44k = runWorkletResampler(input44k, 44_100, 128);
+    expect(frames44k).toHaveLength(2);
+    const expected44k = runFallbackResampler(input44k, 44_100, input44k.length);
+    expect(new Int16Array(frames44k[0].pcm)).toEqual(expected44k.subarray(0, 1_200));
+    expect(new Int16Array(frames44k[1].pcm)).toEqual(expected44k.subarray(1_200, 2_400));
   });
 });
