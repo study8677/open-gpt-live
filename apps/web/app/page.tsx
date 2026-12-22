@@ -15,6 +15,12 @@ import {
 } from "../lib/audio-pcm";
 import { resolveVadConfig } from "../lib/live-config";
 import {
+  INITIAL_RECONNECT_FEEDBACK,
+  handleSessionStart as applySessionStartFeedback,
+  handleSocketClose as applySocketCloseFeedback,
+  handleSocketOpen as applySocketOpenFeedback
+} from "../lib/reconnect-state";
+import {
   AdaptiveVadEngine,
   type SpeechDetector,
   type VadSnapshot
@@ -146,6 +152,7 @@ const noSignalMessage =
 export default function Home() {
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectNowRef = useRef<(() => void) | null>(null);
+  const reconnectFeedbackRef = useRef(INITIAL_RECONNECT_FEEDBACK);
   const pttRecordingRef = useRef<PushToTalkRecording | null>(null);
   const pttHoldRef = useRef<number | "keyboard" | null>(null);
   const pttPermissionPendingRef = useRef(false);
@@ -188,6 +195,7 @@ export default function Home() {
   const [recording, setRecording] = useState(false);
   const [recordingStatus, setRecordingStatus] = useState<string | null>(null);
   const [micError, setMicError] = useState<string | null>(null);
+  const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [manualPlaybackRequestId, setManualPlaybackRequestId] = useState<
     string | null
@@ -264,11 +272,13 @@ export default function Home() {
         reconnectAttempt = 0;
         setConnected(true);
         setConnectionStatus("connected");
-        setError(
+        const nextFeedback = applySocketOpenFeedback(
+          reconnectFeedbackRef.current,
           restoredConnection
-            ? "Gateway reconnected. A new session has started."
-            : null
         );
+        reconnectFeedbackRef.current = nextFeedback;
+        setConnectionNotice(nextFeedback.notice);
+        setError(nextFeedback.error);
       });
 
       socket.addEventListener("close", () => {
@@ -281,9 +291,10 @@ export default function Home() {
         setSessionId(null);
         setConnectionStatus("disconnected");
         cancelRequestsAfterDisconnect();
-        setError(
-          "Gateway disconnected. Reconnecting automatically; the next connection starts a new session."
-        );
+        const nextFeedback = applySocketCloseFeedback();
+        reconnectFeedbackRef.current = nextFeedback;
+        setConnectionNotice(nextFeedback.notice);
+        setError(nextFeedback.error);
         scheduleReconnect();
       });
 
@@ -355,6 +366,12 @@ export default function Home() {
   function handleServerMessage(message: ServerMessage): void {
     if (message.type === WS_EVENTS.SESSION_START) {
       setSessionId(message.sessionId);
+      const nextFeedback = applySessionStartFeedback(
+        reconnectFeedbackRef.current
+      );
+      reconnectFeedbackRef.current = nextFeedback;
+      setConnectionNotice(nextFeedback.notice);
+      setError(nextFeedback.error);
       return;
     }
 
@@ -1654,6 +1671,7 @@ export default function Home() {
           </button>
         </div>
       ) : micError ? <p className="error" role="alert">{micError}</p> : null}
+      {connectionNotice ? <p className="notice">{connectionNotice}</p> : null}
       {error ? <p className="error">{error}</p> : null}
 
       <form
