@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { retryBlockedPlayback } from "./blocked-playback";
+import { retryBlockedPlayback, startPlayback } from "./blocked-playback";
 
 function deferredPlayback() {
   let resolve!: () => void;
@@ -10,6 +10,40 @@ function deferredPlayback() {
   });
   return { audio: { play: vi.fn(() => pending) }, resolve, reject };
 }
+
+describe("initial playback", () => {
+  it.each([null, "newer"])("ignores a late rejection after cleanup (then playing: %s)", async (next) => {
+    const pending = deferredPlayback();
+    const old = { requestId: "old", audio: pending.audio };
+    const newer = next ? { requestId: next, audio: deferredPlayback().audio } : null;
+    const currentRef = { current: old.audio as typeof old.audio | null };
+    const blockedRef = { current: null as typeof old | null };
+    const setManual = vi.fn();
+    const start = startPlayback(old, currentRef, blockedRef, setManual);
+
+    currentRef.current = newer?.audio ?? null;
+    blockedRef.current = newer;
+    pending.reject(new Error("late"));
+    await start;
+
+    expect(blockedRef.current).toBe(newer);
+    expect(setManual).not.toHaveBeenCalled();
+  });
+
+  it("offers manual retry when the current audio is rejected", async () => {
+    const pending = deferredPlayback();
+    const playback = { requestId: "current", audio: pending.audio };
+    const blockedRef = { current: null as typeof playback | null };
+    const setManual = vi.fn();
+    const start = startPlayback(playback, { current: playback.audio }, blockedRef, setManual);
+
+    pending.reject(new Error("blocked"));
+    await start;
+
+    expect(blockedRef.current).toBe(playback);
+    expect(setManual.mock.calls).toEqual([["current"]]);
+  });
+});
 
 describe("manual playback retry", () => {
   it("does not restore a cancelled retry", async () => {
