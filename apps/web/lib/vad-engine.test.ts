@@ -205,4 +205,38 @@ describe("AdaptiveVadEngine", () => {
     expect(snapshot.speechThreshold).toBe(testConfig.speechThreshold);
     expect(snapshot.silenceThreshold).toBe(testConfig.silenceThreshold);
   });
+
+  it("cancels explicitly from speaking and pause without losing calibration or leaking a delayed end", () => {
+    for (const enterState of ["speaking", "pause"] as const) {
+      const harness = createHarness();
+      calibrate(harness, 0.007);
+      const calibratedFloor = harness.engine.getSnapshot().noiseFloor;
+
+      const starts = harness.repeat(0.05, 5);
+      expect(starts).toEqual([
+        expect.objectContaining({ type: "speech_start" })
+      ]);
+      if (enterState === "pause") {
+        expect(harness.repeat(0.001, 2)).toEqual([]);
+      }
+      expect(harness.engine.getSnapshot().state).toBe(enterState);
+
+      const cancelled = harness.engine.cancelTurn(harness.now);
+      expect(cancelled.state).toBe("idle");
+      expect(harness.engine.isTurnActive()).toBe(false);
+      expect(cancelled.noiseFloor).toBeCloseTo(calibratedFloor, 8);
+
+      // Quiet frames well past hangoverMs must not emit a delayed speech_end or speech_cancel.
+      expect(harness.repeat(0.001, 15)).toEqual([]);
+      expect(harness.engine.getSnapshot().state).toBe("idle");
+
+      // A fresh speech sequence starts exactly once after its own debounce interval.
+      expect(harness.repeat(0.05, 3)).toEqual([]);
+      const nextStarts = harness.repeat(0.05, 2);
+      expect(nextStarts).toEqual([
+        expect.objectContaining({ type: "speech_start" })
+      ]);
+      expect(harness.engine.getSnapshot().state).toBe("speaking");
+    }
+  });
 });
