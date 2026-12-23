@@ -165,16 +165,23 @@ export class AdaptiveVadEngine implements SpeechDetector {
       return this.result(rms, now, frame.playbackActive);
     }
 
-    if (now - this.turnStartedAt >= this.config.maxTurnMs) {
+    const { silenceThreshold, speechThreshold } = this.thresholds(false);
+    const elapsed = now - this.turnStartedAt;
+    if (elapsed >= this.config.maxTurnMs) {
+      // Apply the same voice threshold used below, but count only the part of
+      // the final frame up to the deadline. A long pause must not turn a brief
+      // sound into a completed speech turn simply because timeout won.
+      const threshold = this.state === "speaking" ? silenceThreshold : speechThreshold;
+      const boundaryDuration = Math.max(0, frameDurationMs - (elapsed - this.config.maxTurnMs));
+      const voicedDuration = this.voicedDurationMs + (rms >= threshold ? boundaryDuration : 0);
+      const event: SpeechDetectorEvent =
+        voicedDuration < this.config.minimumSpeechMs
+          ? { type: "speech_cancel", endedAt: now, reason: "too_short" }
+          : { type: "speech_end", endedAt: now, reason: "max_duration" };
       this.resetTurn();
-      return this.result(rms, now, false, {
-        type: "speech_end",
-        endedAt: now,
-        reason: "max_duration"
-      });
+      return this.result(rms, now, false, event);
     }
 
-    const { silenceThreshold, speechThreshold } = this.thresholds(false);
     if (this.state === "speaking") {
       if (rms >= silenceThreshold) {
         this.voicedDurationMs += frameDurationMs;

@@ -250,6 +250,71 @@ describe("AdaptiveVadEngine", () => {
     );
   });
 
+  it("cancels short sounds whether hangover or maximum duration ends the turn", () => {
+    for (const [hangoverMs, endedAt] of [[800, 1_000], [820, 1_020], [840, 1_020]]) {
+      const harness = createHarness({
+        adaptiveEnabled: false,
+        startDebounceMs: 160,
+        minimumSpeechMs: 200,
+        maxTurnMs: 1_000,
+        hangoverMs
+      });
+      const options = { advanceMs: 20 };
+      // The first voiced frame starts a candidate; eight more contribute 160 ms.
+      expect(harness.repeat(0.05, 9, options)).toEqual([
+        { type: "speech_start", startedAt: 20 }
+      ]);
+      expect(harness.repeat(0, 42, options)).toEqual([
+        { type: "speech_cancel", endedAt, reason: "too_short" }
+      ]);
+      expect(harness.engine.getSnapshot().state).toBe("idle");
+      expect(harness.repeat(0, 10, options)).toEqual([]);
+    }
+  });
+
+  it("still completes sufficient speech when maximum duration wins", () => {
+    const harness = createHarness({
+      adaptiveEnabled: false,
+      startDebounceMs: 160,
+      minimumSpeechMs: 200,
+      maxTurnMs: 1_000,
+      hangoverMs: 840
+    });
+    const options = { advanceMs: 20 };
+    expect(harness.repeat(0.05, 11, options)).toEqual([
+      { type: "speech_start", startedAt: 20 }
+    ]);
+    expect(harness.repeat(0, 40, options)).toEqual([
+      { type: "speech_end", endedAt: 1_020, reason: "max_duration" }
+    ]);
+    expect(harness.engine.getSnapshot().state).toBe("idle");
+  });
+
+  it("counts voiced time in the final frame only up to the maximum-duration boundary", () => {
+    const options = { advanceMs: 20 };
+    for (const [spokenFrames, silenceFrames, expected] of [
+      [10, 40, { type: "speech_end", reason: "max_duration" }],
+      [9, 41, { type: "speech_cancel", reason: "too_short" }]
+    ] as const) {
+      const harness = createHarness({
+        adaptiveEnabled: false,
+        startDebounceMs: 160,
+        minimumSpeechMs: 200,
+        maxTurnMs: 1_000,
+        hangoverMs: 1_000
+      });
+      expect(harness.repeat(0.05, spokenFrames, options)).toEqual([
+        { type: "speech_start", startedAt: 20 }
+      ]);
+      expect(harness.repeat(0, silenceFrames, options)).toEqual([]);
+      // 20 ms remain before the deadline, even though this frame arrives 40 ms later.
+      expect(harness.frame(0.05, { advanceMs: 40 }).event).toEqual({
+        ...expected, endedAt: 1_040
+      });
+      expect(harness.engine.getSnapshot().state).toBe("idle");
+    }
+  });
+
   it("falls back to the fixed thresholds when adaptive mode is disabled", () => {
     const harness = createHarness({ adaptiveEnabled: false });
     const snapshot = harness.engine.getSnapshot();
