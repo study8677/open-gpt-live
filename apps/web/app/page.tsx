@@ -658,6 +658,7 @@ export default function Home() {
   async function startRecording(): Promise<void> {
     const socket = socketRef.current;
     let requestedStream: MediaStream | null = null;
+    let recordingRequestId: string | undefined;
     if (!socket || !connected || activeRequestId || recording) {
       return;
     }
@@ -709,6 +710,7 @@ export default function Home() {
       beginRequestLatency(requestId, "ptt");
       beginRequest(requestLifecyclesRef.current, requestId, "recording");
       setCurrentRequest(requestId);
+      recordingRequestId = requestId;
       setRecording(true);
       setRecordingStatus("Recording...");
 
@@ -746,7 +748,8 @@ export default function Home() {
           : "Could not start microphone recording. Text input is still available."
       );
       setRecordingStatus(null);
-      clearCurrentRequest();
+      // Permission can fail after a released hold has allowed a newer text turn.
+      if (recordingRequestId) clearCurrentRequest(recordingRequestId);
     }
   }
 
