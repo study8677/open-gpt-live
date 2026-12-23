@@ -183,7 +183,9 @@ export default function Home() {
   const lastSignalAtRef = useRef(0);
   const textInputRef = useRef<HTMLInputElement | null>(null);
   const liveModeRef = useRef(false);
+  const liveStartingRef = useRef(false);
   const liveListeningRef = useRef(false);
+  const [liveStarting, setLiveStarting] = useState(false);
   const [connected, setConnected] = useState(false);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("connecting");
@@ -902,12 +904,17 @@ export default function Home() {
       cleanupLiveMode(true);
       return;
     }
+    if (liveStartingRef.current) {
+      return;
+    }
 
     if (!connected || !navigator.mediaDevices?.getUserMedia) {
       setMicError("This browser does not support microphone recording.");
       return;
     }
 
+    liveStartingRef.current = true;
+    setLiveStarting(true);
     const generation = ++liveModeGenerationRef.current;
     try {
       setError(null);
@@ -943,6 +950,11 @@ export default function Home() {
       if (generation !== liveModeGenerationRef.current) return;
       cleanupLiveMode(false);
       setMicError("Could not start live mode. Text input is still available.");
+    } finally {
+      if (generation === liveModeGenerationRef.current) {
+        liveStartingRef.current = false;
+        setLiveStarting(false);
+      }
     }
   }
 
@@ -1220,6 +1232,8 @@ export default function Home() {
 
   function cleanupLiveMode(notifyGateway = true, updateUi = true): void {
     liveModeGenerationRef.current += 1;
+    liveStartingRef.current = false;
+    if (updateUi) setLiveStarting(false);
     liveModeRef.current = false;
     liveListeningRef.current = false;
     cancelLivePcmTurn(notifyGateway);
@@ -1650,7 +1664,7 @@ export default function Home() {
           <span>{micError}</span>
           <button
             type="button"
-            disabled={!connected || recording}
+            disabled={!connected || recording || liveStarting}
             onClick={() => void toggleLiveMode()}
           >
             Retry microphone
@@ -1689,7 +1703,7 @@ export default function Home() {
         <button
           className={liveMode ? "recording" : "secondary"}
           type="button"
-          disabled={!connected || (!liveMode && recording)}
+          disabled={!connected || liveStarting || (!liveMode && recording)}
           onClick={() => {
             void toggleLiveMode();
           }}
