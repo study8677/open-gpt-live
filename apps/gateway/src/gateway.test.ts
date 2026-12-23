@@ -978,6 +978,101 @@ test("TTS chunks have monotonic sequence and ordered terminal events", async () 
   });
 });
 
+test.each([
+  {
+    name: "punctuation after the maximum",
+    deltas: ["a".repeat(260) + "."],
+    expected: ["a".repeat(240), "a".repeat(20) + "."]
+  },
+  {
+    name: "earlier punctuation before a later over-limit boundary",
+    deltas: ["a".repeat(130) + "." + "b".repeat(151) + "."],
+    expected: ["a".repeat(130) + ".", "b".repeat(151) + "."]
+  },
+  {
+    name: "exact-boundary emoji",
+    deltas: ["a".repeat(238) + "😀" + "end"],
+    expected: ["a".repeat(238) + "😀", "end"]
+  },
+  {
+    name: "emoji across a forced boundary",
+    deltas: ["a".repeat(239) + "😀" + "end"],
+    expected: ["a".repeat(239), "😀end"]
+  },
+  {
+    name: "emoji split across streamed deltas",
+    deltas: ["a".repeat(239) + "\ud83d", "\ude00end"],
+    expected: ["a".repeat(239), "😀end"]
+  },
+  {
+    name: "punctuation followed by whitespace beyond the maximum",
+    deltas: ["a".repeat(239) + ".   end"],
+    expected: ["a".repeat(239) + ".", "end"]
+  },
+  {
+    name: "multiple punctuation-free segments",
+    deltas: ["a".repeat(485)],
+    expected: ["a".repeat(240), "a".repeat(240), "a".repeat(5)]
+  },
+  {
+    name: "regular sentence splitting",
+    deltas: ["a".repeat(30) + ". " + "b".repeat(30) + "! End"],
+    expected: ["a".repeat(30) + ". " + "b".repeat(30) + "!", "End"]
+  }
+])("TTS segments respect length and Unicode boundaries: $name", async ({ deltas, expected }) => {
+  const spoken: string[] = [];
+  const llm: LLMProvider = {
+    async *streamText() {
+      for (const delta of deltas) yield { delta };
+    }
+  };
+  const tts: TTSProvider = {
+    async *synthesize({ text }) {
+      spoken.push(text);
+      yield audioOutput([1]);
+    }
+  };
+
+  await withGateway(defaultProviders({ llm, tts }), {}, async (client) => {
+    client.send({ type: WS_EVENTS.USER_TEXT, requestId: "segments", text: "speak" });
+    await client.waitFor(
+      (message) => message.type === WS_EVENTS.TTS_END && message.requestId === "segments"
+    );
+    assert.deepEqual(spoken, expected);
+    assert.ok(spoken.every((segment) => segment.length <= 240 && Buffer.from(segment, "utf8").toString("utf8") === segment));
+    assert.equal(spoken.join("").replace(/\s/g, ""), deltas.join("").replace(/\s/g, ""));
+    const chunks = client.messages.filter(
+      (message) => message.type === WS_EVENTS.TTS_CHUNK
+    );
+    assert.deepEqual(chunks.map((chunk) => chunk.sequence), expected.map((_, index) => index));
+  });
+});
+
+test("a one-unit TTS limit still preserves an indivisible surrogate pair", async () => {
+  const spoken: string[] = [];
+  const llm: LLMProvider = {
+    async *streamText() {
+      yield { delta: "\ud83d" };
+      yield { delta: "\ude00x" };
+    }
+  };
+  const tts: TTSProvider = {
+    async *synthesize({ text }) {
+      spoken.push(text);
+      yield audioOutput([1]);
+    }
+  };
+  await withGateway(defaultProviders({ llm, tts }), {
+    ttsSegmentMinLength: 1, ttsSegmentMaxLength: 1
+  }, async (client) => {
+    client.send({ type: WS_EVENTS.USER_TEXT, requestId: "tiny-segment", text: "speak" });
+    await client.waitFor(
+      (message) => message.type === WS_EVENTS.TTS_END && message.requestId === "tiny-segment"
+    );
+    assert.deepEqual(spoken, ["😀", "x"]);
+  });
+});
+
 test("STT errors terminate the turn and allow the request id to be reused", async () => {
   let calls = 0;
   const stt: STTProvider = {

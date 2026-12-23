@@ -104,6 +104,8 @@ Realtime STT expects PCM16, mono, 24 kHz input. It is an explicit opt-in because
 | `TTS_VOICE` | `alloy` | Voice sent to the provider. |
 | `TTS_FORMAT` | `mp3` | Requested audio format. `mp3` is the recommended browser path. |
 
+The Gateway splits assistant text into speech segments (defaults: 24 minimum and 240 maximum UTF-16 code units). Sentence punctuation is preferred within the maximum; otherwise a forced split preserves complete Unicode code points, even across streamed deltas. If an embedded Gateway is configured with a one-unit maximum, an indivisible surrogate pair may occupy two units.
+
 ## Browser and VAD
 
 `NEXT_PUBLIC_GATEWAY_WS_URL` defaults to `ws://localhost:8787`. Production pages served over HTTPS must use a `wss://` URL.
