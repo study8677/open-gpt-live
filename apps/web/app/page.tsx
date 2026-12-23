@@ -8,6 +8,7 @@ import {
   type ServerMessage
 } from "@open-gpt-live/protocol";
 import {
+  appendPreRollFrame,
   LIVE_PCM_MIME_TYPE,
   LIVE_PCM_SAMPLE_RATE,
   Pcm16FrameBuffer,
@@ -1039,7 +1040,7 @@ export default function Home() {
     if (detector.isTurnActive()) {
       sendLivePcmFrame(frame);
     } else {
-      appendPreRollFrame(frame);
+      appendPreRollFrame(preRollFramesRef.current, frame, vadConfig.preRollMs);
     }
 
     const playbackActive = isPlaybackActive();
@@ -1205,15 +1206,6 @@ export default function Home() {
       turn.requestId,
       "transcribing"
     );
-  }
-
-  function appendPreRollFrame(frame: LivePcmFrame): void {
-    const frames = preRollFramesRef.current;
-    frames.push(frame);
-    let durationMs = frames.reduce((sum, item) => sum + item.durationMs, 0);
-    while (frames.length > 0 && durationMs > vadConfig.preRollMs) {
-      durationMs -= frames.shift()?.durationMs ?? 0;
-    }
   }
 
   function clearPreRoll(): void {

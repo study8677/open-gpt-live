@@ -1,3 +1,5 @@
+import { LIVE_PCM_FRAME_MS } from "./audio-pcm";
+
 export interface PublicVadEnvironment {
   adaptiveEnabled?: string;
   calibrationMs?: string;
@@ -128,6 +130,23 @@ export function resolveVadConfig(
     0,
     2_000
   );
+  const maxPreRollMs = Math.min(1_000, hangoverMs);
+  let preRollMs = Math.min(
+    readNumber(environment.preRollMs, DEFAULT_VAD_CONFIG.preRollMs, 0, 1_000),
+    maxPreRollMs
+  );
+  let startDebounceMs = normalizeStartDebounceMs(
+    requestedStartDebounceMs,
+    maxTurnMs
+  );
+  if (preRollMs > 0) {
+    // The buffer holds complete frames, including the candidate and confirmation
+    // frames. The detector confirms on a subsequent frame even at zero debounce.
+    const maxFrames = Math.floor(maxPreRollMs / LIVE_PCM_FRAME_MS);
+    startDebounceMs = Math.min(startDebounceMs, (maxFrames - 1) * LIVE_PCM_FRAME_MS);
+    const confirmationFrames = Math.max(1, Math.ceil(startDebounceMs / LIVE_PCM_FRAME_MS));
+    preRollMs = Math.max(preRollMs, (confirmationFrames + 1) * LIVE_PCM_FRAME_MS);
+  }
   const boundedDynamicSilenceMin = Math.min(
     dynamicSilenceMin,
     dynamicSpeechMax * 0.9
@@ -173,11 +192,7 @@ export function resolveVadConfig(
     speechThreshold,
     // Hysteresis only works when the silence threshold is below speech start.
     silenceThreshold: Math.min(requestedSilenceThreshold, speechThreshold * 0.9),
-    // Debounce must finish before maxTurnMs so turns do not expire immediately on start.
-    startDebounceMs: normalizeStartDebounceMs(
-      requestedStartDebounceMs,
-      maxTurnMs
-    ),
+    startDebounceMs,
     minimumSpeechMs: readNumber(
       environment.minimumSpeechMs,
       DEFAULT_VAD_CONFIG.minimumSpeechMs,
@@ -186,16 +201,7 @@ export function resolveVadConfig(
     ),
     hangoverMs,
     maxTurnMs,
-    // The delayed recording stream must catch up before the VAD hangover ends.
-    preRollMs: Math.min(
-      readNumber(
-        environment.preRollMs,
-        DEFAULT_VAD_CONFIG.preRollMs,
-        0,
-        1_000
-      ),
-      hangoverMs
-    ),
+    preRollMs,
     playbackThresholdMultiplier: readNumber(
       environment.playbackThresholdMultiplier,
       DEFAULT_VAD_CONFIG.playbackThresholdMultiplier,
