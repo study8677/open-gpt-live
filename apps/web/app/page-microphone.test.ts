@@ -150,7 +150,9 @@ beforeEach(async () => {
   vi.stubGlobal("window", {
     AudioContext: FakeAudioContext,
     setInterval: (callback: () => void) => { interval = callback; return 1; },
-    clearInterval: () => { interval = undefined; }
+    clearInterval: () => { interval = undefined; },
+    setTimeout: () => 1,
+    clearTimeout: () => {}
   });
   vi.stubEnv("NEXT_PUBLIC_VAD_ADAPTIVE_ENABLED", "true");
   Home = (await import("./page")).default;
@@ -280,7 +282,7 @@ describe("live mode startup guard", () => {
     const failedAlerts = alerts(failedTree);
     assert.equal(failedAlerts.length, 1);
     assert.match(textOf(failedAlerts[0]), /Could not start live mode/);
-    const retry = button(failedAlerts[0], "Retry microphone");
+    const retry = button(failedTree, "Live experimental");
     assert.equal(retry.disabled, false);
 
     retry.onClick?.();
