@@ -220,3 +220,101 @@ describe("microphone error announcements", () => {
     assert.ok(descendants(cleared).some(node => node.props["aria-label"] === "Message"));
   });
 });
+
+describe("live mode startup guard", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("ignores rapid repeated activation while microphone permission is pending", async () => {
+    let calls = 0;
+    let stopped = 0;
+    const pendingStream = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    getUserMedia = () => {
+      calls += 1;
+      return pendingStream.promise;
+    };
+
+    const initialLiveBtn = button(hooks.render(Home), "Live experimental");
+    initialLiveBtn.onClick?.();
+    // Stale handler call before rerender must still be ignored by liveStartingRef.
+    initialLiveBtn.onClick?.();
+    // Rendered button should also reflect liveStarting while pending.
+    const pendingTree = hooks.render(Home);
+    const pendingLiveBtn = button(pendingTree, "Live experimental");
+    assert.equal(pendingLiveBtn.disabled, true);
+    pendingLiveBtn.onClick?.();
+    assert.equal(calls, 1);
+
+    pendingStream.resolve({ getTracks: () => [{ stop: () => { stopped += 1; } }] });
+    await flush();
+
+    const activeTree = hooks.render(Home);
+    assert.equal(button(activeTree, "Live on").disabled, false);
+    assert.equal(stopped, 0);
+  });
+
+  it("allows retrying after a rejected permission request", async () => {
+    let calls = 0;
+    let stopped = 0;
+    const first = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    const second = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    getUserMedia = () => {
+      calls += 1;
+      return calls === 1 ? first.promise : second.promise;
+    };
+
+    button(hooks.render(Home), "Live experimental").onClick?.();
+    assert.equal(calls, 1);
+
+    first.reject(new DOMException("Denied", "NotAllowedError"));
+    await flush();
+
+    const failedTree = hooks.render(Home);
+    const failedAlerts = alerts(failedTree);
+    assert.equal(failedAlerts.length, 1);
+    assert.match(textOf(failedAlerts[0]), /Could not start live mode/);
+    const retry = button(failedAlerts[0], "Retry microphone");
+    assert.equal(retry.disabled, false);
+
+    retry.onClick?.();
+    assert.equal(calls, 2);
+    second.resolve({ getTracks: () => [{ stop: () => { stopped += 1; } }] });
+    await flush();
+
+    const recoveredTree = hooks.render(Home);
+    assert.equal(alerts(recoveredTree).length, 0);
+    assert.equal(button(recoveredTree, "Live on").disabled, false);
+    assert.equal(stopped, 0);
+  });
+
+  it("disposes a late stream if the socket disconnects while permission is pending", async () => {
+    let calls = 0;
+    let stopped = 0;
+    const pendingStream = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    getUserMedia = () => {
+      calls += 1;
+      return pendingStream.promise;
+    };
+
+    button(hooks.render(Home), "Live experimental").onClick?.();
+    assert.equal(calls, 1);
+
+    socket.close();
+    socket.dispatchEvent(new Event("close"));
+    hooks.render(Home);
+
+    pendingStream.resolve({ getTracks: () => [{ stop: () => { stopped += 1; } }] });
+    await flush();
+
+    const tree = hooks.render(Home);
+    assert.equal(stopped, 1);
+    assert.ok(descendants(tree).some(node => node.type === "button" && node.props.children === "Live experimental"));
+  });
+});
