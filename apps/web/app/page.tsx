@@ -184,8 +184,10 @@ export default function Home() {
   const textInputRef = useRef<HTMLInputElement | null>(null);
   const liveModeRef = useRef(false);
   const liveStartingRef = useRef(false);
+  const livePermissionPendingRef = useRef(false);
   const liveListeningRef = useRef(false);
   const [liveStarting, setLiveStarting] = useState(false);
+  const [pttPermissionPending, setPttPermissionPending] = useState(false);
   const [connected, setConnected] = useState(false);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("connecting");
@@ -641,6 +643,7 @@ export default function Home() {
     // A released hold may still be waiting for the permission promise to
     // settle. Don't let a new hold reset that attempt's cancellation.
     if (
+      liveStartingRef.current || livePermissionPendingRef.current || liveModeRef.current ||
       pttHoldRef.current !== null ||
       pttPermissionPendingRef.current ||
       pttRecordingRef.current
@@ -669,6 +672,7 @@ export default function Home() {
 
     try {
       pttPermissionPendingRef.current = true;
+      setPttPermissionPending(true);
       pttStartCancelledRef.current = false;
       setError(null);
       setMicError(null);
@@ -676,7 +680,6 @@ export default function Home() {
 
       const stream = await getAudioInputStream();
       requestedStream = stream;
-      pttPermissionPendingRef.current = false;
       if (
         pttStartCancelledRef.current ||
         !connected ||
@@ -737,7 +740,6 @@ export default function Home() {
 
       recorder.start(recorderTimesliceMs);
     } catch (reason) {
-      pttPermissionPendingRef.current = false;
       requestedStream?.getTracks().forEach((track) => track.stop());
       cancelPushToTalkRecording();
       setMicError(
@@ -747,6 +749,9 @@ export default function Home() {
       );
       setRecordingStatus(null);
       clearCurrentRequest();
+    } finally {
+      pttPermissionPendingRef.current = false;
+      setPttPermissionPending(false);
     }
   }
 
@@ -904,7 +909,8 @@ export default function Home() {
       cleanupLiveMode(true);
       return;
     }
-    if (liveStartingRef.current) {
+    if (liveStartingRef.current || livePermissionPendingRef.current ||
+        pttPermissionPendingRef.current || pttRecordingRef.current) {
       return;
     }
 
@@ -920,7 +926,10 @@ export default function Home() {
       setError(null);
       setMicError(null);
       setRecordingStatus("Starting live mode...");
-      const stream = await getAudioInputStream();
+      livePermissionPendingRef.current = true;
+      const stream = await getAudioInputStream().finally(() => {
+        livePermissionPendingRef.current = false;
+      });
       if (
         generation !== liveModeGenerationRef.current ||
         !socketRef.current ||
@@ -1672,7 +1681,7 @@ export default function Home() {
           <span>{micError}</span>
           <button
             type="button"
-            disabled={!connected || recording || liveStarting}
+            disabled={!connected || recording || liveStarting || pttPermissionPending}
             onClick={() => void toggleLiveMode()}
           >
             Retry microphone
@@ -1711,7 +1720,7 @@ export default function Home() {
         <button
           className={liveMode ? "recording" : "secondary"}
           type="button"
-          disabled={!connected || liveStarting || (!liveMode && recording)}
+          disabled={!connected || liveStarting || pttPermissionPending || (!liveMode && recording)}
           onClick={() => {
             void toggleLiveMode();
           }}
@@ -1722,7 +1731,7 @@ export default function Home() {
           className={recording ? "recording" : "secondary"}
           type="button"
           disabled={
-            liveMode || !connected || (Boolean(activeRequestId) && !recording)
+            liveMode || liveStarting || !connected || (Boolean(activeRequestId) && !recording)
           }
           onPointerDown={(event) => {
             if (!event.isPrimary || event.button !== 0) return;

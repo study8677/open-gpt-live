@@ -68,6 +68,7 @@ type Props = {
   "aria-label"?: string;
   disabled?: boolean;
   onKeyDown?: (event: object) => void;
+  onKeyUp?: (event: object) => void;
   onClick?: () => void;
   onChange?: (event: object) => void;
   onSubmit?: (event: object) => void;
@@ -262,6 +263,49 @@ describe("live mode startup guard", () => {
     const activeTree = hooks.render(Home);
     assert.equal(button(activeTree, "Live on").disabled, false);
     assert.equal(stopped, 0);
+  });
+
+
+  it("keeps push-to-talk idle while Live is requesting microphone permission", async () => {
+    const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    const acquire = vi.fn(() => pending.promise);
+    getUserMedia = acquire;
+    const ready = hooks.render(Home);
+    const staleHold = button(ready, "Hold to Talk");
+    button(ready, "Live experimental").onClick?.();
+    assert.equal(button(hooks.render(Home), "Hold to Talk").disabled, true);
+    staleHold.onKeyDown?.({ key: " ", repeat: false, preventDefault() {} });
+    assert.equal(acquire.mock.calls.length, 1);
+
+    pending.resolve({ getTracks: () => [{ stop() {} }] });
+    await flush();
+    assert.equal(button(hooks.render(Home), "Live on").disabled, false);
+  });
+
+  it("keeps Live idle until a released push-to-talk request settles", async () => {
+    const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    const acquire = vi.fn(() => pending.promise);
+    const stop = vi.fn();
+    getUserMedia = acquire;
+    const ready = hooks.render(Home);
+    const hold = button(ready, "Hold to Talk");
+    const staleLive = button(ready, "Live experimental");
+    const space = { key: " ", repeat: false, preventDefault() {} };
+    hold.onKeyDown?.(space);
+    hold.onKeyUp?.(space);
+    assert.equal(button(hooks.render(Home), "Live experimental").disabled, true);
+    staleLive.onClick?.();
+    assert.equal(acquire.mock.calls.length, 1);
+
+    pending.resolve({ getTracks: () => [{ stop }] });
+    await flush();
+    assert.equal(stop.mock.calls.length, 1);
+    const retry = button(hooks.render(Home), "Live experimental");
+    assert.equal(retry.disabled, false);
+    getUserMedia = async () => ({ getTracks: () => [{ stop() {} }] });
+    retry.onClick?.();
+    await flush();
+    assert.equal(button(hooks.render(Home), "Live on").disabled, false);
   });
 
   it("allows retrying after a rejected permission request", async () => {
