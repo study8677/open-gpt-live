@@ -1498,12 +1498,19 @@ export default function Home() {
     clearCurrentRequest(requestId);
   }
 
+  function removePendingReply(requestId: string): void {
+    setMessages((current) => current.filter((message) =>
+      !(message.requestId === requestId && message.role === "assistant" && message.content === "")
+    ));
+  }
+
   function cancelRequest(
     requestId: string,
     latencyStatus: Exclude<LatencyRequestStatus, "active" | "completed"> =
       "interrupted"
   ): void {
     settleRequest(requestLifecyclesRef.current, requestId, "cancelled");
+    removePendingReply(requestId);
     settleRequestLatency(requestId, latencyStatus);
     ignorePlaybackRequest(requestId);
 
@@ -1530,6 +1537,7 @@ export default function Home() {
 
   function cancelRequestsAfterDisconnect(): void {
     for (const requestId of cancelActiveRequests(requestLifecyclesRef.current)) {
+      removePendingReply(requestId);
       ignorePlaybackRequest(requestId);
       settleRequestLatency(requestId, "interrupted");
     }

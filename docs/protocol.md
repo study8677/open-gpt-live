@@ -353,6 +353,8 @@ Gateway behavior:
 - Sends `tts.end` with `reason: "interrupted"` if TTS had started.
 - Does not append the partial assistant response to session history.
 
+When a request is cancelled by an interruption, request error, or disconnect, the Web app removes its empty assistant reply from the transcript. The user message and any reply text already received stay visible.
+
 ## Error Message
 
 Direction: gateway -> client

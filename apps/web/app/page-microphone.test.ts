@@ -70,6 +70,7 @@ type Props = {
   onKeyDown?: (event: object) => void;
   onClick?: () => void;
   onChange?: (event: object) => void;
+  onSubmit?: (event: object) => void;
 };
 type Element = ReactElement<Props>;
 
@@ -106,6 +107,7 @@ class FakeSocket extends EventTarget {
   static CONNECTING = 0;
   static OPEN = 1;
   readyState = FakeSocket.CONNECTING;
+  send = vi.fn<(frame: string) => void>();
   constructor() {
     super();
     socket = this;
@@ -319,4 +321,63 @@ describe("live mode startup guard", () => {
     assert.equal(stopped, 1);
     assert.ok(descendants(tree).some(node => node.type === "button" && node.props.children === "Live experimental"));
   });
+});
+
+describe("cancelled text replies", () => {
+  function send(text: string): string {
+    const input = descendants(hooks.render(Home)).find(node => node.props["aria-label"] === "Message");
+    assert.ok(input?.props.onChange);
+    input.props.onChange({ target: { value: text } });
+    const tree = hooks.render(Home);
+    assert.equal(button(tree, "Send").disabled, false);
+    const form = descendants(tree).find(node => node.type === "form");
+    assert.ok(form?.props.onSubmit);
+    form.props.onSubmit({ preventDefault() {} });
+    const frame = JSON.parse(socket.send.mock.calls.at(-1)![0]);
+    assert.equal(frame.type, "user.text");
+    assert.equal(frame.text, text);
+    return frame.requestId;
+  }
+
+  function receive(message: object) {
+    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+  }
+
+  function transcript() {
+    return descendants(hooks.render(Home))
+      .filter(node => node.type === "article")
+      .map(node => textOf(node));
+  }
+
+  for (const ending of ["error", "disconnect", "interrupt", "llm.done", "tts.end"] as const) {
+    it(`removes only the pending reply after ${ending} and ignores late events`, () => {
+      // A settled, silent turn belongs to a different request.
+      const earlier = send("Earlier");
+      receive({ type: "tts.end", requestId: earlier, reason: "stop" });
+      const previous = transcript();
+
+      const first = send("First");
+      receive({ type: "llm.delta", requestId: first, delta: "Partial" });
+      button(hooks.render(Home), "Stop").onClick?.();
+      const requestId = send("Second");
+      const history = [...previous, "YouFirst", "AssistantPartial", "YouSecond"];
+      assert.deepEqual(transcript(), [...history, "Assistant..."]);
+
+      // An old cancellation must not clear the new placeholder.
+      receive({ type: "error", requestId: first, message: "Old request" });
+      assert.deepEqual(transcript(), [...history, "Assistant..."]);
+      if (ending === "disconnect") {
+        socket.close();
+        socket.dispatchEvent(new Event("close"));
+      } else if (ending === "interrupt") {
+        button(hooks.render(Home), "Stop").onClick?.();
+      } else if (ending === "error") {
+        receive({ type: "error", requestId, message: "Request failed" });
+      } else {
+        receive({ type: ending, requestId, reason: "interrupted" });
+      }
+      receive({ type: "llm.delta", requestId, delta: "Too late" });
+      assert.deepEqual(transcript(), history);
+    });
+  }
 });
