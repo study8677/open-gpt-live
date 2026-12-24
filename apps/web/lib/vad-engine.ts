@@ -46,6 +46,9 @@ export interface SpeechDetector {
   isTurnActive(): boolean;
 }
 
+// Longer callback intervals cannot establish continuous observed voice.
+const MAX_OBSERVED_FRAME_MS = 250;
+
 export class AdaptiveVadEngine implements SpeechDetector {
   private readonly startDebounceMs: number;
   private state: VadState;
@@ -87,7 +90,8 @@ export class AdaptiveVadEngine implements SpeechDetector {
   processFrame(frame: SpeechDetectorFrame): SpeechDetectorResult {
     const rms = clamp(Number.isFinite(frame.rms) ? frame.rms : 0, 0, 1);
     const now = Math.max(frame.now, this.lastFrameAt);
-    const frameDurationMs = clamp(now - this.lastFrameAt, 0, 250);
+    const frameGapMs = now - this.lastFrameAt;
+    const frameDurationMs = clamp(frameGapMs, 0, MAX_OBSERVED_FRAME_MS);
     this.lastFrameAt = now;
 
     if (this.state === "calibrating") {
@@ -148,6 +152,14 @@ export class AdaptiveVadEngine implements SpeechDetector {
       const { speechThreshold } = this.thresholds(frame.playbackActive);
       if (rms < speechThreshold) {
         this.resetCandidate();
+        return this.result(rms, now, frame.playbackActive);
+      }
+
+      // A gap beyond the existing observed-frame duration cap cannot confirm
+      // a continuous candidate. Start a fresh debounce from this voiced frame;
+      // confirmed turns retain their wall-clock timeout.
+      if (frameGapMs > MAX_OBSERVED_FRAME_MS) {
+        this.candidateStartedAt = now;
         return this.result(rms, now, frame.playbackActive);
       }
 
