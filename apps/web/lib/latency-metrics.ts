@@ -58,6 +58,14 @@ export function markLatency(
   const current = registry.get(requestId);
   if (!current) return undefined;
 
+  // Successful generation can finish before buffered audio starts playing.
+  if (
+    mark === "firstAudioPlaybackAt" &&
+    (current.status === "interrupted" || current.status === "error")
+  ) {
+    return toLatencySnapshot(current);
+  }
+
   // Every milestone is first-observation latency. Late duplicate events must
   // not make an already displayed result look slower.
   if (current[mark] === undefined) {
