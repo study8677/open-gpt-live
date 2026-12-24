@@ -68,6 +68,7 @@ type Props = {
   "aria-label"?: string;
   disabled?: boolean;
   onKeyDown?: (event: object) => void;
+  onKeyUp?: (event: object) => void;
   onClick?: () => void;
   onChange?: (event: object) => void;
   onSubmit?: (event: object) => void;
@@ -108,6 +109,9 @@ class FakeSocket extends EventTarget {
   static OPEN = 1;
   readyState = FakeSocket.CONNECTING;
   send = vi.fn<(frame: string) => void>();
+  get sent(): Array<{ type: string; requestId?: string; text?: string; reason?: string }> {
+    return this.send.mock.calls.map(([frame]) => JSON.parse(frame));
+  }
   constructor() {
     super();
     socket = this;
@@ -225,17 +229,114 @@ describe("microphone error announcements", () => {
   });
 });
 
-describe("live mode startup guard", () => {
-  function deferred<T>() {
-    let resolve!: (value: T) => void;
-    let reject!: (reason: unknown) => void;
-    const promise = new Promise<T>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { promise, resolve, reject };
-  }
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
+describe("push-to-talk startup failure", () => {
+  it("keeps a newer text request active and interruptible after a late permission denial", async () => {
+    const pendingStream = deferred<unknown>();
+    getUserMedia = () => pendingStream.promise;
+    const hold = button(hooks.render(Home), "Hold to Talk");
+    hold.onKeyDown?.({ key: " ", preventDefault() {} });
+    hold.onKeyUp?.({ key: " ", preventDefault() {} });
+
+    const pending = hooks.render(Home);
+    const input = descendants(pending).find(node => node.props["aria-label"] === "Message");
+    assert.ok(input?.props.onChange);
+    input.props.onChange({ target: { value: "New text turn" } });
+    const composer = hooks.render(Home);
+    assert.equal(button(composer, "Send").disabled, false);
+    const form = descendants(composer).find(node => node.type === "form");
+    assert.ok(form?.props.onSubmit);
+    form.props.onSubmit({ preventDefault() {} });
+
+    const textRequest = socket.sent.find(message => message.type === "user.text");
+    assert.ok(textRequest?.requestId);
+    assert.equal(textRequest.text, "New text turn");
+    assert.equal(button(hooks.render(Home), "Stop").disabled, false);
+
+    pendingStream.reject(new DOMException("Denied", "NotAllowedError"));
+    await flush();
+    const tree = hooks.render(Home);
+    assert.deepEqual(alerts(tree).map(textOf), [
+      "Microphone permission was denied. Text input is still available."
+    ]);
+    assert.ok(!textOf(tree).includes("Requesting microphone permission"));
+    // The active request's ID must survive the old attempt's cleanup.
+    assert.equal(button(tree, "Stop").disabled, false);
+    assert.equal(button(tree, "Hold to Talk").disabled, true);
+    const nextInput = descendants(tree).find(node => node.props["aria-label"] === "Message");
+    nextInput?.props.onChange?.({ target: { value: "Next draft" } });
+    assert.equal(button(hooks.render(Home), "Send").disabled, true);
+
+    button(hooks.render(Home), "Stop").onClick?.();
+    assert.deepEqual(socket.sent.at(-1), {
+      type: "interrupt", requestId: textRequest.requestId, reason: "user clicked stop"
+    });
+    assert.equal(button(hooks.render(Home), "Send").disabled, false);
+  });
+
+  it("cleans up a denied permission attempt when there is no newer turn", async () => {
+    const pendingStream = deferred<unknown>();
+    let calls = 0;
+    getUserMedia = () => { calls++; return pendingStream.promise; };
+    const hold = button(hooks.render(Home), "Hold to Talk");
+    hold.onKeyDown?.({ key: " ", preventDefault() {} });
+    hold.onKeyUp?.({ key: " ", preventDefault() {} });
+    pendingStream.reject(new DOMException("Denied", "NotAllowedError"));
+    await flush();
+
+    let tree = hooks.render(Home);
+    assert.deepEqual(alerts(tree).map(textOf), [
+      "Microphone permission was denied. Text input is still available."
+    ]);
+    assert.ok(!textOf(tree).includes("Requesting microphone permission"));
+    assert.equal(button(tree, "Stop").disabled, true);
+    assert.equal(button(tree, "Hold to Talk").disabled, false);
+
+    const retry = deferred<unknown>();
+    getUserMedia = () => { calls++; return retry.promise; };
+    button(tree, "Hold to Talk").onKeyDown?.({ key: " ", preventDefault() {} });
+    assert.equal(calls, 2);
+    tree = hooks.render(Home);
+    assert.equal(alerts(tree).length, 0);
+    retry.reject(new Error("Device unavailable"));
+    await flush();
+  });
+
+  it("still releases the request and stream when MediaRecorder.start throws", async () => {
+    class FailingRecorder extends EventTarget {
+      static isTypeSupported() { return true; }
+      state = "inactive";
+      mimeType = "audio/webm";
+      start() { throw new Error("Recording could not start"); }
+    }
+
+    let stopped = 0;
+    vi.stubGlobal("MediaRecorder", FailingRecorder);
+    getUserMedia = async () => ({ getTracks: () => [{ stop: () => stopped++ }] });
+    button(hooks.render(Home), "Hold to Talk").onKeyDown?.({ key: " ", preventDefault() {} });
+    await flush();
+
+    const tree = hooks.render(Home);
+    assert.deepEqual(alerts(tree).map(textOf), [
+      "Could not start microphone recording. Text input is still available."
+    ]);
+    assert.equal(stopped, 1);
+    assert.ok(!textOf(tree).includes("Recording..."));
+    assert.equal(button(tree, "Stop").disabled, true);
+    assert.equal(button(tree, "Hold to Talk").disabled, false);
+  });
+});
+
+describe("live mode startup guard", () => {
   it("ignores rapid repeated activation while microphone permission is pending", async () => {
     let calls = 0;
     let stopped = 0;
