@@ -128,6 +128,12 @@ export function resolveVadConfig(
     0,
     2_000
   );
+  const requestedMinimumSpeechMs = readNumber(
+    environment.minimumSpeechMs,
+    DEFAULT_VAD_CONFIG.minimumSpeechMs,
+    0,
+    5_000
+  );
   const boundedDynamicSilenceMin = Math.min(
     dynamicSilenceMin,
     dynamicSpeechMax * 0.9
@@ -178,11 +184,10 @@ export function resolveVadConfig(
       requestedStartDebounceMs,
       maxTurnMs
     ),
-    minimumSpeechMs: readNumber(
-      environment.minimumSpeechMs,
-      DEFAULT_VAD_CONFIG.minimumSpeechMs,
-      0,
-      5_000
+    // Minimum speech cannot exceed maxTurnMs, or no turn could ever qualify.
+    minimumSpeechMs: normalizeMinimumSpeechMs(
+      requestedMinimumSpeechMs,
+      maxTurnMs
     ),
     hangoverMs,
     maxTurnMs,
@@ -227,6 +232,18 @@ export function normalizeStartDebounceMs(
     DEFAULT_VAD_CONFIG.startDebounceMs,
     Math.max(0, maxTurnMs - 1)
   );
+}
+
+/**
+ * Bound minimum speech duration to maxTurnMs so a valid turn can still
+ * accumulate enough voiced speech before hitting the turn timeout.
+ * Equality is allowed because a continuous turn can fill maxTurnMs.
+ */
+export function normalizeMinimumSpeechMs(
+  minimumSpeechMs: number,
+  maxTurnMs: number
+): number {
+  return Math.min(minimumSpeechMs, Math.max(0, maxTurnMs));
 }
 
 function readBoolean(value: string | undefined, fallback: boolean): boolean {
