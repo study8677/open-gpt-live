@@ -2,6 +2,19 @@ export const LIVE_PCM_SAMPLE_RATE = 24_000;
 export const LIVE_PCM_MIME_TYPE = "audio/pcm;rate=24000";
 export const LIVE_PCM_FRAME_MS = 50;
 
+/** Keep the newest complete frames that fit in the pre-roll buffer. */
+export function appendPreRollFrame<Frame extends { durationMs: number }>(
+  frames: Frame[],
+  frame: Frame,
+  capacityMs: number
+): void {
+  frames.push(frame);
+  let durationMs = frames.reduce((sum, item) => sum + item.durationMs, 0);
+  while (frames.length > 0 && durationMs > capacityMs) {
+    durationMs -= frames.shift()?.durationMs ?? 0;
+  }
+}
+
 /** Stateful linear resampler for the ScriptProcessor fallback path. */
 export class StreamingPcm16Resampler {
   private readonly ratio: number;

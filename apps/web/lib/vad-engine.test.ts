@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_VAD_CONFIG, type VadConfig } from "./live-config";
+import { appendPreRollFrame, LIVE_PCM_FRAME_MS } from "./audio-pcm";
+import { DEFAULT_VAD_CONFIG, resolveVadConfig, type VadConfig } from "./live-config";
 import {
   AdaptiveVadEngine,
   type SpeechDetectorEvent,
@@ -440,5 +441,45 @@ describe("AdaptiveVadEngine", () => {
         suppressStartsUntil: 0
       }).event
     ).toBeUndefined();
+  });
+});
+
+describe("speech-start pre-roll", () => {
+  it.each([
+    { debounce: 350, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 350 },
+    { debounce: 400, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 400 },
+    { debounce: 425, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 450 },
+    { debounce: 600, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 600 },
+    { debounce: 600, preRoll: 400, hangover: 450, firstFrame: 0, confirmedAt: 400 },
+    { debounce: 160, preRoll: 1, hangover: 750, firstFrame: 0, confirmedAt: 200 },
+    { debounce: 600, preRoll: 0, hangover: 750, firstFrame: undefined, confirmedAt: 600 }
+  ])("preserves the candidate audio for %o", ({
+    debounce, preRoll, hangover, firstFrame, confirmedAt
+  }) => {
+    const config = resolveVadConfig({
+      adaptiveEnabled: "0",
+      startDebounceMs: String(debounce),
+      preRollMs: String(preRoll),
+      hangoverMs: String(hangover)
+    });
+    const engine = new AdaptiveVadEngine(config);
+    const frames: { durationMs: number; at: number }[] = [];
+    engine.reset(0);
+    for (let at = 0; at <= 650; at += LIVE_PCM_FRAME_MS) {
+      appendPreRollFrame(frames, { durationMs: LIVE_PCM_FRAME_MS, at }, config.preRollMs);
+      const { event } = engine.processFrame({
+        rms: 0.2, now: at, playbackActive: false, suppressStartsUntil: 0
+      });
+      if (event?.type === "speech_start") {
+        expect(event.startedAt).toBe(0);
+        expect(at).toBe(confirmedAt);
+        expect(frames[0]?.at).toBe(firstFrame);
+        if (firstFrame !== undefined) {
+          expect(frames.at(-1)?.at).toBe(at);
+        }
+        return;
+      }
+    }
+    expect.fail("expected speech start");
   });
 });

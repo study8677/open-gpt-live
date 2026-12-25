@@ -75,6 +75,18 @@ describe("resolveVadConfig", () => {
     expect(config.preRollMs).toBe(300);
   });
 
+  it("expands enabled pre-roll to hold the start and confirmation frames", () => {
+    expect(resolveVadConfig({ startDebounceMs: "600", preRollMs: "400" }))
+      .toMatchObject({ startDebounceMs: 600, preRollMs: 650 });
+    expect(resolveVadConfig({ startDebounceMs: "0", preRollMs: "1" }))
+      .toMatchObject({ startDebounceMs: 0, preRollMs: 100 });
+  });
+
+  it("bounds enabled debounce when the hangover cannot hold the required frames", () => {
+    expect(resolveVadConfig({ startDebounceMs: "999", maxTurnMs: "1000", hangoverMs: "475" }))
+      .toMatchObject({ startDebounceMs: 400, preRollMs: 450, maxTurnMs: 1_000 });
+  });
+
   it("falls back to the default debounce when start debounce reaches or exceeds max turn", () => {
     expect(
       resolveVadConfig({
@@ -99,7 +111,8 @@ describe("resolveVadConfig", () => {
     expect(
       resolveVadConfig({
         startDebounceMs: "999",
-        maxTurnMs: "1000"
+        maxTurnMs: "1000",
+        preRollMs: "0"
       })
     ).toMatchObject({
       startDebounceMs: 999,
