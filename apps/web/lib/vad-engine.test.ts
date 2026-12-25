@@ -146,6 +146,84 @@ describe("AdaptiveVadEngine", () => {
     ]);
   });
 
+  describe("candidate continuity across missing frames", () => {
+    const fixedDefaults = { ...DEFAULT_VAD_CONFIG, adaptiveEnabled: false };
+
+    it.each([20, 600])("does not confirm two isolated voiced frames separated by %i ms", (gapMs) => {
+      const harness = createHarness(fixedDefaults);
+      expect(harness.frame(0.2, { advanceMs: 0 }).event).toBeUndefined();
+      expect(harness.frame(0.2, { advanceMs: gapMs }).event).toBeUndefined();
+      expect(harness.repeat(0, 40, { advanceMs: 20 })).toEqual([]);
+      expect(harness.engine.getSnapshot().state).toBe("idle");
+    });
+
+    it("restarts the candidate clock at the first observed voice after a gap", () => {
+      const harness = createHarness(fixedDefaults);
+      harness.frame(0.2, { advanceMs: 0 });
+      expect(harness.frame(0.2, { advanceMs: 600 }).snapshot.state).toBe("speech_candidate");
+      expect(harness.repeat(0.2, 7, { advanceMs: 20 })).toEqual([]);
+      expect(harness.frame(0.2, { advanceMs: 20 }).event).toEqual({
+        type: "speech_start", startedAt: 600
+      });
+      // Additional observed speech satisfies minimum voiced duration.
+      expect(harness.repeat(0.2, 3, { advanceMs: 20 })).toEqual([]);
+      expect(harness.repeat(0, 40, { advanceMs: 20 })).toEqual([
+        expect.objectContaining({ type: "speech_end", reason: "silence" })
+      ]);
+    });
+
+    it("does not credit the missing interval toward minimum voiced duration", () => {
+      const harness = createHarness(fixedDefaults);
+      harness.frame(0.2, { advanceMs: 0 });
+      harness.frame(0.2, { advanceMs: 600 });
+      expect(harness.repeat(0.2, 8, { advanceMs: 20 })).toEqual([
+        { type: "speech_start", startedAt: 600 }
+      ]);
+      expect(harness.repeat(0, 40, { advanceMs: 20 })).toEqual([
+        expect.objectContaining({ type: "speech_cancel", reason: "too_short" })
+      ]);
+    });
+
+    it("honors suppression before starting a candidate after a gap", () => {
+      const harness = createHarness(fixedDefaults);
+      harness.frame(0.2, { advanceMs: 0 });
+      const suppressed = harness.frame(0.2, { advanceMs: 600, suppressStartsUntil: 700 });
+      expect(suppressed.snapshot.state).toBe("idle");
+      expect(suppressed.event).toBeUndefined();
+      expect(harness.frame(0.2, { advanceMs: 100 }).event).toBeUndefined();
+      expect(harness.repeat(0.2, 8, { advanceMs: 20 })).toEqual([
+        { type: "speech_start", startedAt: 700 }
+      ]);
+    });
+
+    it("preserves the existing observed-frame boundary and restarts only above it", () => {
+      const atCap = createHarness({ ...fixedDefaults, startDebounceMs: 250 });
+      atCap.frame(0.2, { advanceMs: 0 });
+      expect(atCap.frame(0.2, { advanceMs: 250 }).event).toEqual({
+        type: "speech_start", startedAt: 0
+      });
+      const overCap = createHarness({ ...fixedDefaults, startDebounceMs: 250 });
+      overCap.frame(0.2, { advanceMs: 0 });
+      expect(overCap.frame(0.2, { advanceMs: 251 }).event).toBeUndefined();
+      expect(overCap.frame(0.2, { advanceMs: 250 }).event).toEqual({
+        type: "speech_start", startedAt: 251
+      });
+    });
+
+    it("keeps the timeout tied to a confirmed turn's start even after another gap", () => {
+      const harness = createHarness({ ...fixedDefaults, maxTurnMs: 1000 });
+      harness.frame(0.2, { advanceMs: 0 });
+      expect(harness.frame(0.2, { advanceMs: 600 }).event).toBeUndefined();
+      expect(harness.repeat(0.2, 8, { advanceMs: 20 })).toEqual([
+        { type: "speech_start", startedAt: 600 }
+      ]);
+      expect(harness.frame(0.2, { advanceMs: 839 }).event).toBeUndefined();
+      expect(harness.frame(0.2, { advanceMs: 1 }).event).toEqual({
+        type: "speech_end", endedAt: 1600, reason: "max_duration"
+      });
+    });
+  });
+
   it("uses playback boost and post-playback suppression for new starts", () => {
     const harness = createHarness();
     calibrate(harness);
