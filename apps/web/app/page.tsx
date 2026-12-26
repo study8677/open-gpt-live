@@ -1050,6 +1050,7 @@ export default function Home() {
     const wasCalibrating = detector.getSnapshot().state === "calibrating";
     const result = detector.processFrame({
       rms,
+      durationMs: frame.durationMs,
       now,
       playbackActive,
       suppressStartsUntil: playbackVadSuppressedUntilRef.current

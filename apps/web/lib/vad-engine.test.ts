@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appendPreRollFrame, LIVE_PCM_FRAME_MS } from "./audio-pcm";
+import { appendPreRollFrame, LIVE_PCM_FRAME_MS, LIVE_PCM_SAMPLE_RATE, Pcm16FrameBuffer, StreamingPcm16Resampler } from "./audio-pcm";
 import { DEFAULT_VAD_CONFIG, resolveVadConfig, type VadConfig } from "./live-config";
 import {
   AdaptiveVadEngine,
@@ -481,5 +481,53 @@ describe("speech-start pre-roll", () => {
       }
     }
     expect.fail("expected speech start");
+  });
+});
+
+
+describe("PCM-timed speech onset", () => {
+  it("retains the candidate despite jitter in independently supplied callback times", () => {
+    const config = resolveVadConfig({ adaptiveEnabled: "0", startDebounceMs: "400", preRollMs: "400" });
+    const engine = new AdaptiveVadEngine(config);
+    const frames: { durationMs: number; index: number }[] = [];
+    engine.reset(0);
+    const times = [0, 50, 100, 150, 200, 250, 300, 350, 399, 450];
+    let confirmedAt = -1;
+    for (const [index, now] of times.entries()) {
+      appendPreRollFrame(frames, { durationMs: 50, index }, config.preRollMs);
+      const { event } = engine.processFrame({ rms: 0.2, durationMs: 50, now, playbackActive: false, suppressStartsUntil: 0 });
+      if (event?.type === "speech_start") {
+        confirmedAt = now;
+        expect(frames[0]?.index).toBe(0);
+        break;
+      }
+    }
+    expect(confirmedAt).toBe(399);
+  });
+
+  it.each([350, 400, 600])("retains the onset through 48 kHz fallback callbacks at %i ms debounce", (debounce) => {
+    const config = resolveVadConfig({ adaptiveEnabled: "0", startDebounceMs: String(debounce), preRollMs: "400" });
+    const engine = new AdaptiveVadEngine(config);
+    const resampler = new StreamingPcm16Resampler(48_000);
+    const buffer = new Pcm16FrameBuffer();
+    const frames: { durationMs: number; index: number }[] = [];
+    let index = 0;
+    let confirmed = false;
+    engine.reset(0);
+    for (let callback = 0; callback < 30 && !confirmed; callback += 1) {
+      const output = resampler.push(new Float32Array(2_048).fill(0.2));
+      for (const samples of buffer.push(output)) {
+        const durationMs = samples.length / LIVE_PCM_SAMPLE_RATE * 1_000;
+        appendPreRollFrame(frames, { durationMs, index: index++ }, config.preRollMs);
+        const rms = Math.sqrt(samples.reduce((sum, sample) => sum + (sample / 32768) ** 2, 0) / samples.length);
+        const { event } = engine.processFrame({ rms, durationMs, now: callback * 2_048 / 48, playbackActive: false, suppressStartsUntil: 0 });
+        if (event?.type === "speech_start") {
+          expect(frames[0]?.index).toBe(0);
+          confirmed = true;
+          break;
+        }
+      }
+    }
+    expect(confirmed).toBe(true);
   });
 });
