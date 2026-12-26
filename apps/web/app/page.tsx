@@ -43,6 +43,7 @@ import {
   transitionRequest,
   type RequestLifecycleRegistry
 } from "../lib/request-lifecycle";
+import { createPttSendQueue } from "../lib/ptt-send-queue";
 import { sendRaw, sendTextTurn } from "../lib/send-text-turn";
 import { retryBlockedPlayback, startPlayback } from "../lib/blocked-playback";
 
@@ -81,8 +82,7 @@ interface PushToTalkRecording {
   recorder: MediaRecorder;
   stream: MediaStream;
   mimeType: string;
-  sequence: number;
-  pendingSends: Array<Promise<void>>;
+  sends: ReturnType<typeof createPttSendQueue>;
   cancelled: boolean;
   finalizing: boolean;
 }
@@ -700,8 +700,7 @@ export default function Home() {
         recorder,
         stream,
         mimeType: recorder.mimeType || mimeType || "audio/webm",
-        sequence: 0,
-        pendingSends: [],
+        sends: createPttSendQueue((sequence, chunk) => sendPttChunk(context, sequence, chunk)),
         cancelled: false,
         finalizing: false
       };
@@ -724,9 +723,7 @@ export default function Home() {
           return;
         }
 
-        const sequence = context.sequence++;
-        const sendPromise = sendAudioBlob(context, event.data, sequence);
-        context.pendingSends.push(sendPromise);
+        context.sends.enqueue(blobToBase64(event.data));
       });
 
       recorder.addEventListener("stop", () => {
@@ -778,19 +775,18 @@ export default function Home() {
     context.recorder.stop();
   }
 
-  async function sendAudioBlob(
+  function sendPttChunk(
     context: PushToTalkRecording,
-    blob: Blob,
-    sequence: number
-  ): Promise<void> {
-    const chunk = await blobToBase64(blob);
+    sequence: number,
+    chunk?: string
+  ): boolean {
     const socket = socketRef.current;
     if (
       context.cancelled ||
       !socket ||
       !canAcceptRequestEvent(requestLifecyclesRef.current, context.requestId)
     ) {
-      return;
+      return false;
     }
 
     if (!sendRaw(socket, {
@@ -800,36 +796,18 @@ export default function Home() {
       mimeType: context.mimeType,
       sequence,
       turnMode: "ptt",
-      isFinal: false
+      isFinal: chunk === undefined
     })) {
       throw new Error("gateway disconnected");
     }
+    return true;
   }
 
   async function finalizePushToTalkRecording(
     context: PushToTalkRecording
   ): Promise<void> {
     try {
-      await Promise.all(context.pendingSends);
-      const socket = socketRef.current;
-      if (
-        context.cancelled ||
-        !socket ||
-        !canAcceptRequestEvent(requestLifecyclesRef.current, context.requestId)
-      ) {
-        return;
-      }
-
-      if (!sendRaw(socket, {
-        type: WS_EVENTS.AUDIO_CHUNK,
-        requestId: context.requestId,
-        mimeType: context.mimeType,
-        sequence: context.sequence,
-        turnMode: "ptt",
-        isFinal: true
-      })) {
-        throw new Error("gateway disconnected");
-      }
+      if (!(await context.sends.finish())) return;
 
       transitionRequest(
         requestLifecyclesRef.current,

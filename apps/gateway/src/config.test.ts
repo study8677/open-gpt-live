@@ -95,3 +95,69 @@ test("runtime config rejects invalid boolean and realtime delay values", () => {
     /exact http\(s\) origins without paths/
   );
 });
+
+test("defaults survive blank values, and padded values are normalized consistently", () => {
+  assert.deepEqual(loadGatewayRuntimeConfig({
+    GATEWAY_PORT: " ", GATEWAY_HOST: "\t", TTS_ENABLED: " ", TTS_FORMAT: "",
+    OPENAI_API_KEY: " ", ALLOWED_ORIGINS: " ", LOG_LEVEL: ""
+  }), {
+    host: "0.0.0.0", port: 8787, ttsEnabled: false, ttsFormat: "mp3",
+    allowedOrigins: [], logLevel: "info", realtimeSttEnabled: false
+  });
+  const config = loadGatewayRuntimeConfig({
+    GATEWAY_PORT: " 0 ", GATEWAY_HOST: " localhost ", OPENAI_API_KEY: " test ",
+    STT_REALTIME_ENABLED: " 1 ", STT_REALTIME_LANGUAGE: " zh ",
+    TTS_ENABLED: " false ", TTS_VOICE: " alloy ", LOG_LEVEL: " warn "
+  });
+  assert.equal(config.host, "localhost");
+  assert.equal(config.port, 0);
+  assert.equal(config.realtimeSttEnabled, true);
+  assert.equal(config.realtimeSttLanguage, "zh");
+  assert.equal(config.ttsVoice, "alloy");
+  assert.equal(config.ttsEnabled, false);
+  assert.equal(config.logLevel, "warn");
+  assert.equal(loadGatewayRuntimeConfig({ GATEWAY_PORT: "65535" }).port, 65535);
+  assert.equal(loadGatewayRuntimeConfig({ OPENAI_API_KEY: "key" }).ttsEnabled, true);
+});
+
+test.each(["-1", "65536", "1.2", "NaN", "Infinity", "1e3", "0x10", "+2"])(
+  "rejects non-decimal or out-of-range port %s", (GATEWAY_PORT) => {
+    assert.throws(() => loadGatewayRuntimeConfig({ GATEWAY_PORT }), /GATEWAY_PORT/);
+  }
+);
+
+test("rejects malformed origins, endpoints and log levels without echoing credentials", () => {
+  for (const [key, value] of [
+    ["ALLOWED_ORIGINS", " , "], ["ALLOWED_ORIGINS", "https://user:private@host"],
+    ["ALLOWED_ORIGINS", "bad"], ["LOG_LEVEL", "verbose"],
+    ["STT_REALTIME_URL", "https://host"], ["OPENAI_BASE_URL", "not a URL"],
+    ["OPENAI_BASE_URL", "http://host/v1?"], ["STT_BASE_URL", "http://host/v1#"],
+    ["STT_REALTIME_URL", "wss://host/realtime#"],
+    ["TTS_FORMAT", "x".repeat(257)], ["TTS_VOICE", "x".repeat(257)],
+    ["STT_BASE_URL", "file:///tmp"], ["TTS_BASE_URL", "https://host/v1?key=private"]
+  ]) {
+    assert.throws(() => loadGatewayRuntimeConfig({
+      OPENAI_API_KEY: "key", STT_REALTIME_ENABLED: "true", [key]: value
+    }), (error: Error) => error.message.includes(key) && !error.message.includes("private"));
+  }
+});
+
+test("blank credentials never enable realtime STT or satisfy hosted production defaults", () => {
+  assert.throws(() => loadGatewayRuntimeConfig({
+    STT_REALTIME_ENABLED: " true ", STT_API_KEY: " ", OPENAI_API_KEY: ""
+  }), /requires STT_API_KEY/);
+  assert.throws(() => loadGatewayRuntimeConfig({
+    NODE_ENV: " production ", OPENAI_BASE_URL: " https://api.openai.com./v1 ", OPENAI_API_KEY: " "
+  }), /OPENAI_API_KEY is required/);
+});
+
+test("supports realtime queries and trims TTS metadata before applying the limit", () => {
+  const value = "x".repeat(256);
+  const config = loadGatewayRuntimeConfig({
+    STT_API_KEY: "key", STT_REALTIME_ENABLED: "true",
+    STT_REALTIME_URL: "wss://host/realtime?model=custom",
+    TTS_VOICE: ` ${value} `, TTS_FORMAT: ` ${value} `
+  });
+  assert.equal(config.ttsVoice, value);
+  assert.equal(config.ttsFormat, value);
+});

@@ -66,7 +66,7 @@ This experimental profile points the HTTP adapters at Ollama and Speaches. Expli
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `GATEWAY_HOST` | `0.0.0.0` | Interface used by the HTTP/WebSocket server. |
-| `GATEWAY_PORT` | `8787` | Shared port for WebSocket sessions and `/healthz`. |
+| `GATEWAY_PORT` | `8787` | Decimal port from 0 to 65535 for WebSocket sessions and `/healthz` (also available at `/health`). Zero selects an available port. |
 | `ALLOWED_ORIGINS` | empty | Comma-separated exact HTTP(S) browser origins allowed to open WebSockets. Empty allows all origins for local development. |
 | `LOG_LEVEL` | `info` | Minimum structured log level: `debug`, `info`, `warn`, or `error`. |
 | `OPENAI_API_KEY` | none | LLM credential. Required for `api.openai.com`; optional for an explicit self-hosted HTTP base URL. |
@@ -91,7 +91,7 @@ This experimental profile points the HTTP adapters at Ollama and Speaches. Expli
 | `STT_REALTIME_LANGUAGE` | empty | Optional language hint, such as `en` or `zh`. |
 | `STT_REALTIME_DELAY` | empty | Latency/accuracy tradeoff: `minimal`, `low`, `medium`, `high`, or `xhigh`. |
 
-Realtime STT expects PCM16, mono, 24 kHz input. It is an explicit opt-in because an arbitrary OpenAI-compatible HTTP provider may not implement the Realtime WebSocket protocol.
+Realtime STT expects PCM16, mono, 24 kHz input. The adapter times out a pending connection after 15 seconds. If the socket cannot keep up with audio, the Gateway falls back to batch STT. It is an explicit opt-in because an arbitrary OpenAI-compatible HTTP provider may not implement the Realtime WebSocket protocol.
 
 ## TTS
 
@@ -140,6 +140,8 @@ These values are build-time browser configuration. Rebuild the Web app after cha
 The current `SpeechDetector` implementation deliberately remains lightweight RMS logic. It is behind a small interface so a WebRTC VAD or model-backed detector can be substituted later without changing audio capture or turn transport.
 
 ## Startup validation
+
+The Gateway trims surrounding whitespace from configuration values. HTTP provider base URLs must use HTTP or HTTPS and omit credentials, queries and fragments. The realtime endpoint must use WS or WSS and omit credentials and fragments. Queries are allowed on this endpoint. Both `TTS_FORMAT` and `TTS_VOICE` are limited to 256 UTF-16 code units after trimming.
 
 When `NODE_ENV=production`, the Gateway fails fast when an HTTP provider points at `api.openai.com` without its applicable credential. Explicit self-hosted HTTP provider URLs can run without a key. Realtime STT still requires `STT_API_KEY` or `OPENAI_API_KEY` when enabled. The Gateway also rejects invalid ports, booleans, log levels, HTTP(S) origin syntax, and Realtime delay values before accepting traffic.
 
