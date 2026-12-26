@@ -147,3 +147,220 @@ function stubEmptyProviderKeys(): void {
   vi.stubEnv("STT_API_KEY", "");
   vi.stubEnv("TTS_API_KEY", "");
 }
+
+const config = { apiKey: " test-key ", baseUrl: " http://local.test/v1/// " };
+const input = { data: new Uint8Array([9, 1, 2, 8]).subarray(1, 3), mimeType: "audio/mp4" };
+const llm = new OpenAILLMProvider(config);
+const stt = new OpenAIWhisperProvider(config);
+const tts = new OpenAITTSProvider({ ...config, voice: "default", format: "wav" });
+
+async function collect<T>(source: AsyncIterable<T>) {
+  const values: T[] = [];
+  for await (const value of source) values.push(value);
+  return values;
+}
+
+function mockResponse(response: Response) {
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => response);
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+function byteStream(text: string) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const byte of new TextEncoder().encode(text)) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    }
+  });
+}
+
+const event = (content: unknown) => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] });
+
+test.each(["\n", "\r", "\r\n"])("SSE handles single-byte fragments and line ending %j", async (newline) => {
+  const body = byteStream([
+    ": comment", "event: message", 'data: {"choices":', ': ping',
+    'data:[{"delta":{"content":"中文🌍"}}]}', "", "data:", "",
+    event(""), "", event(null), "", "data: {\"choices\":[]}", "",
+    event(" "), "", event("last")
+  ].join(newline));
+  mockResponse(new Response(body));
+  assert.deepEqual(await collect(llm.streamText([])), [
+    { delta: "中文🌍" }, { delta: " " }, { delta: "last" }
+  ]);
+  assert.equal(body.locked, false);
+});
+
+test("SSE accepts a null error field but rejects non-null errors even with a delta", async () => {
+  const frame = (error: unknown) => new Response("data: " + JSON.stringify({
+    choices: [{ delta: { content: "ok" } }], error
+  }) + "\n\n");
+  mockResponse(frame(null));
+  assert.deepEqual(await collect(llm.streamText([])), [{ delta: "ok" }]);
+  for (const error of [{ message: "failed" }, false, ""]) {
+    mockResponse(frame(error));
+    await assert.rejects(collect(llm.streamText([])), /invalid stream event/);
+  }
+});
+
+test("DONE cancels an open response and ignores trailing data", async () => {
+  const cancel = vi.fn();
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(event("ok") + "\n\ndata: [DONE]\n\ndata: bad\n\n"));
+    },
+    cancel
+  });
+  mockResponse(new Response(body));
+  assert.deepEqual(await collect(llm.streamText([])), [{ delta: "ok" }]);
+  assert.equal(cancel.mock.calls.length, 1);
+  assert.equal(body.locked, false);
+});
+
+test.each(["data: {secret", "data: null", 'data: {"error":"secret"}', event(42)])(
+  "malformed SSE fails without disclosing data (%s)", async (line) => {
+    const response = new Response(line + "\n\n");
+    mockResponse(response);
+    await assert.rejects(collect(llm.streamText([])), (error: Error) =>
+      /invalid/.test(error.message) && !error.message.includes("secret"));
+    assert.equal(response.body?.locked, false);
+  }
+);
+
+for (const [name, run] of [
+  ["LLM", (signal?: AbortSignal) => collect(llm.streamText([], { signal }))],
+  ["STT", (signal?: AbortSignal) => stt.transcribe(input, { signal })],
+  ["TTS", (signal?: AbortSignal) => collect(tts.synthesize({ text: "hi" }, { signal }))]
+] as const) {
+  test(`${name} rejects missing bodies and discards potentially sensitive HTTP errors`, async () => {
+    mockResponse(new Response(null));
+    await assert.rejects(run(), /no response body/);
+    const cancel = vi.fn();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("secret".repeat(10000)));
+      },
+      cancel
+    });
+    mockResponse(new Response(body, { status: 429 }));
+    await assert.rejects(run(), (error: Error) =>
+      error.message.endsWith("429") && !error.message.includes("secret") && error.message.length < 100);
+    assert.equal(cancel.mock.calls.length, 1);
+  });
+
+  test(`${name} propagates cancellation even when the transport ignores abort`, async () => {
+    const controller = new AbortController();
+    const cancel = vi.fn();
+    let ready!: () => void;
+    const reading = new Promise<void>((resolve) => { ready = resolve; });
+    const body = new ReadableStream({ pull: ready, cancel }, { highWaterMark: 0 });
+    const fetch = mockResponse(new Response(body));
+    const result = run(controller.signal);
+    await reading;
+    assert.equal(fetch.mock.calls[0][1].signal, controller.signal);
+    controller.abort();
+    if (name === "STT") await assert.rejects(result, { name: "AbortError" });
+    else assert.deepEqual(await result, []);
+    assert.equal(cancel.mock.calls.length, 1);
+    assert.equal(body.locked, false);
+    await assert.rejects(run(controller.signal), { name: "AbortError" });
+    assert.equal(fetch.mock.calls.length, 1);
+  });
+
+  test(`${name} propagates mid-body transport failure and releases the reader`, async () => {
+    const body = new ReadableStream({ pull(controller) { controller.error(new Error("offline")); } });
+    mockResponse(new Response(body));
+    await assert.rejects(run(), /offline/);
+    assert.equal(body.locked, false);
+  });
+}
+
+test("STT multipart serializes the exact audio view, filename, model and generated boundary", async () => {
+  const fetch = mockResponse(new Response(byteStream('{"text":"你好"}')));
+  const provider = new OpenAIWhisperProvider({ ...config, model: "test-model" });
+  assert.deepEqual(await provider.transcribe(input), { text: "你好" });
+  const [url, init] = fetch.mock.calls[0];
+  assert.equal(url, "http://local.test/v1/audio/transcriptions");
+  const request = new Request(url, init);
+  assert.equal(request.headers.get("authorization"), "Bearer test-key");
+  assert.match(request.headers.get("content-type")!, /^multipart\/form-data; boundary=.+/);
+  const form = await request.formData();
+  assert.equal(form.get("model"), "test-model");
+  const file = form.get("file");
+  assert.ok(file instanceof File);
+  assert.equal(file.name, "recording.mp4");
+  assert.equal(file.type, input.mimeType);
+  assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], [1, 2]);
+});
+
+test("STT rejects empty input, malformed responses and empty transcripts", async () => {
+  const fetch = mockResponse(new Response(""));
+  await assert.rejects(stt.transcribe({ ...input, data: new Uint8Array() }), /non-empty audio/);
+  assert.equal(fetch.mock.calls.length, 0);
+  for (const json of ["", "{", "null", "{}", '{"text":2}', '{"text":" "}']) {
+    mockResponse(new Response(json));
+    await assert.rejects(stt.transcribe(input), /invalid JSON|no text/);
+  }
+});
+
+test("TTS uses override or configured options and rejects empty or non-audio payloads", async () => {
+  for (const [voice, format, mimeType] of [
+    ["", "", "audio/wav"], ["v", "opus", "audio/ogg; codecs=opus"], ["v", "pcm", "audio/pcm"],
+    ["v", "aac", "audio/aac"], ["v", "flac", "audio/flac"]
+  ]) {
+    const fetch = mockResponse(new Response(byteStream("ab")));
+    const chunks = await collect(tts.synthesize({ text: "hi", voice, format, sampleRate: 24000 }));
+    assert.deepEqual(chunks.map((chunk) => [...chunk.audio]), [[97], [98]]);
+    assert.equal(chunks[0].mimeType, mimeType);
+    assert.equal(chunks[0].sampleRate, 24000);
+    const body = JSON.parse(String(fetch.mock.calls[0][1].body));
+    assert.equal(body.voice, voice || "default");
+    assert.equal(body.response_format, format || "wav");
+  }
+  mockResponse(Response.json({ error: "whoops" }));
+  await assert.rejects(collect(tts.synthesize({ text: "hi" })), /non-audio/);
+  mockResponse(new Response(new Uint8Array()));
+  await assert.rejects(collect(tts.synthesize({ text: "hi" })), /empty audio/);
+  await assert.rejects(collect(tts.synthesize({ text: " " })), /non-empty text/);
+});
+
+test("aborting after the first delta drops buffered events", async () => {
+  const controller = new AbortController();
+  mockResponse(new Response(event("a") + "\n\n" + event("b") + "\n\n"));
+  const iterator = llm.streamText([], { signal: controller.signal })[Symbol.asyncIterator]();
+  assert.deepEqual((await iterator.next()).value, { delta: "a" });
+  controller.abort();
+  assert.equal((await iterator.next()).done, true);
+});
+
+test("adjacent complete data lines from compatible servers remain separate", async () => {
+  mockResponse(new Response([event("a"), ": ignore", event("b"), "data: [DONE]", "", ""].join("\n")));
+  assert.deepEqual(await collect(llm.streamText([])), [{ delta: "a" }, { delta: "b" }]);
+});
+
+test("abort or early consumer return releases a suspended TTS reader", async () => {
+  for (const mode of ["abort", "return"]) {
+    const controller = new AbortController();
+    const cancel = vi.fn(async () => { throw new Error("cancel failed"); });
+    const body = new ReadableStream({
+      start(stream) { stream.enqueue(Uint8Array.of(1, 2)); },
+      cancel
+    });
+    mockResponse(new Response(body));
+    const iterator = tts.synthesize({ text: "a" }, { signal: controller.signal })[Symbol.asyncIterator]();
+    assert.equal((await iterator.next()).done, false);
+    if (mode === "abort") controller.abort();
+    else await iterator.return!();
+    assert.equal(body.locked, false);
+    assert.equal(cancel.mock.calls.length, 1);
+    assert.equal((await iterator.next()).done, true);
+  }
+});
+
+test("oversized SSE events and batch responses are cancelled before JSON parsing", async () => {
+  const huge = "a".repeat(4 * 1024 * 1024 + 1);
+  mockResponse(new Response("data: " + huge));
+  await assert.rejects(collect(llm.streamText([])), /too large/);
+  mockResponse(new Response(huge));
+  await assert.rejects(stt.transcribe(input), /too large/);
+});
