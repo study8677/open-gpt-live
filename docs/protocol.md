@@ -55,6 +55,10 @@ Every message is a JSON object with a `type` field.
 
 Request-scoped messages should include a `requestId`. The browser generates this ID for `user.text`, and the gateway echoes it in `llm.delta` and `llm.done`.
 
+Use a fresh request ID per turn. Starting another text or audio turn supersedes the current turn on that connection. A scoped interrupt only affects the matching request. An interrupt without an ID cancels the active turn.
+
+IDs, MIME types, voice names and format names must be nonblank and at most 256 UTF-16 code units long. Sequence numbers and segment indices are non-negative safe integers. Speech timestamps, durations and RMS readings must be finite and non-negative. Browser timestamps and durations may include fractional milliseconds.
+
 ## Implemented Events
 
 ### `session.start`
@@ -86,7 +90,7 @@ Confirms the active session.
 
 Direction: client -> gateway
 
-Sends a text message to the gateway.
+Sends a nonblank text message of up to 65,536 UTF-16 code units to the gateway.
 
 ```json
 {
@@ -98,11 +102,12 @@ Sends a text message to the gateway.
 
 Gateway behavior:
 
-- Appends the user text to in-memory session history.
-- Sends the full session history to the configured LLM provider.
+- If validation fails, returns an `error` with the submitted `requestId` when the ID is valid and does not belong to an active turn.
+- Sends the system prompt, retained conversation history and current user text to the configured LLM provider.
 - Streams response chunks back as `llm.delta`.
 - Segments assistant text and streams speech back as `tts.chunk` when TTS is configured.
-- Appends the complete assistant response to session history after normal completion.
+- Saves the user message and nonblank assistant reply together when the LLM completes normally. Failed or interrupted text generation leaves history unchanged.
+- Retains up to 32 complete pairs totaling at most 131,072 UTF-16 code units. The gateway evicts the oldest pairs first and always keeps the system prompt.
 
 ### `audio.chunk`
 
@@ -114,7 +119,7 @@ Sends one MediaRecorder chunk for the current push-to-talk turn. The browser sho
 {
   "type": "audio.chunk",
   "requestId": "request-uuid",
-  "chunk": "base64-encoded-webm-opus-data",
+  "chunk": "GkXfow==",
   "mimeType": "audio/webm;codecs=opus",
   "sequence": 0,
   "turnMode": "ptt",
@@ -137,11 +142,12 @@ Final message:
 
 Gateway behavior:
 
-- Aggregates chunks by `requestId`.
-- Rejects turns larger than 25 MB before calling STT.
+- Aggregates one recording at a time by `requestId`. Start at sequence zero and increment by one for every frame, including the final marker. Keep the same MIME type and turn mode. Duplicate or missing sequences invalidate the recording.
+- Accepts standard base64 with or without padding. Only a final marker may omit the chunk or send an empty string. Empty turns never reach STT.
+- Rejects turns larger than 25 MiB or more than 65,536 data frames. Each outbound TTS chunk is also limited to 25 MiB of decoded audio.
 - Transcribes the full turn with the configured STT provider after `isFinal: true`.
 - Sends `transcript.final`.
-- Appends the transcript to in-memory session history as a user message.
+- Uses the transcript as the user message under the same history rules as text input.
 - Streams the assistant response through `llm.delta`.
 - Streams generated speech through `tts.start`, `tts.chunk`, and `tts.end` when TTS is configured.
 
@@ -151,7 +157,7 @@ In Live Mode, `audio.chunk` uses `turnMode: "live"`, `mimeType: "audio/pcm;rate=
 {
   "type": "audio.chunk",
   "requestId": "request-uuid",
-  "chunk": "base64-encoded-pcm16-frame",
+  "chunk": "AQACAA==",
   "mimeType": "audio/pcm;rate=24000",
   "sequence": 0,
   "turnMode": "live",
@@ -159,7 +165,7 @@ In Live Mode, `audio.chunk` uses `turnMode: "live"`, `mimeType: "audio/pcm;rate=
 }
 ```
 
-The Gateway forwards these frames to Streaming STT when configured. Only `transcript.final` is submitted to the LLM. For batch fallback, PCM16 frames are wrapped in a valid mono WAV container before they are sent to the batch STT adapter.
+The Gateway forwards these frames to Streaming STT when configured. The default 15-second deadline for the final transcript begins at speech end and includes any remaining connection setup time. Only `transcript.final` is submitted to the LLM. For batch fallback, PCM16 frames are wrapped in a valid mono WAV container before they are sent to the batch STT adapter.
 
 ### `vad.speech_start`
 
@@ -290,7 +296,7 @@ Sends one base64-encoded generated speech chunk. Chunks are ordered by `sequence
   "type": "tts.chunk",
   "requestId": "request-uuid",
   "sequence": 0,
-  "chunk": "base64-encoded-mp3-audio",
+  "chunk": "//sQAA==",
   "mimeType": "audio/mpeg",
   "segmentIndex": 0,
   "isFinal": false
@@ -335,7 +341,7 @@ Acknowledges that the browser finished playing a TTS chunk. The current gateway 
 
 Direction: client -> gateway
 
-Requests cancellation of the active stream.
+Requests cancellation of the active stream. The optional `reason` string can contain up to 256 UTF-16 code units.
 
 ```json
 {
