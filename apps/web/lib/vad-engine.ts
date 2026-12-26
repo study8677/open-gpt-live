@@ -9,6 +9,8 @@ export type VadState =
 
 export interface SpeechDetectorFrame {
   rms: number;
+  /** Duration of the PCM frame, independent of callback scheduling. */
+  durationMs?: number;
   now: number;
   playbackActive: boolean;
   suppressStartsUntil: number;
@@ -56,6 +58,7 @@ export class AdaptiveVadEngine implements SpeechDetector {
   private calibrationStartedAt = 0;
   private calibrationSamples: number[] = [];
   private candidateStartedAt = 0;
+  private candidateAudioMs = 0;
   private turnStartedAt = 0;
   private silenceStartedAt = 0;
   private voicedDurationMs = 0;
@@ -142,6 +145,7 @@ export class AdaptiveVadEngine implements SpeechDetector {
       if (rms >= speechThreshold) {
         this.state = "speech_candidate";
         this.candidateStartedAt = now;
+        this.candidateAudioMs = 0;
       } else if (this.config.adaptiveEnabled && !frame.playbackActive) {
         this.updateNoiseFloor(rms);
       }
@@ -160,10 +164,16 @@ export class AdaptiveVadEngine implements SpeechDetector {
       // confirmed turns retain their wall-clock timeout.
       if (frameGapMs > MAX_OBSERVED_FRAME_MS) {
         this.candidateStartedAt = now;
+        this.candidateAudioMs = 0;
         return this.result(rms, now, frame.playbackActive);
       }
 
-      if (now - this.candidateStartedAt >= this.startDebounceMs) {
+      // Count observed audio instead of callback intervals: scheduling jitter
+      // can otherwise evict the onset before wall-clock debounce completes.
+      this.candidateAudioMs += Number.isFinite(frame.durationMs)
+        ? clamp(frame.durationMs!, 0, MAX_OBSERVED_FRAME_MS)
+        : frameDurationMs;
+      if (this.candidateAudioMs >= this.startDebounceMs) {
         const startedAt = this.candidateStartedAt;
         this.state = "speaking";
         this.turnStartedAt = startedAt;
@@ -319,6 +329,7 @@ export class AdaptiveVadEngine implements SpeechDetector {
   private resetCandidate(): void {
     this.state = "idle";
     this.candidateStartedAt = 0;
+    this.candidateAudioMs = 0;
   }
 
   private resetTurn(): void {

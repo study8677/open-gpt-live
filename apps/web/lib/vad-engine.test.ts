@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_VAD_CONFIG, type VadConfig } from "./live-config";
+import { appendPreRollFrame, LIVE_PCM_FRAME_MS, LIVE_PCM_SAMPLE_RATE, Pcm16FrameBuffer, StreamingPcm16Resampler } from "./audio-pcm";
+import { DEFAULT_VAD_CONFIG, resolveVadConfig, type VadConfig } from "./live-config";
 import {
   AdaptiveVadEngine,
   type SpeechDetectorEvent,
@@ -440,5 +441,93 @@ describe("AdaptiveVadEngine", () => {
         suppressStartsUntil: 0
       }).event
     ).toBeUndefined();
+  });
+});
+
+describe("speech-start pre-roll", () => {
+  it.each([
+    { debounce: 350, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 350 },
+    { debounce: 400, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 400 },
+    { debounce: 425, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 450 },
+    { debounce: 600, preRoll: 400, hangover: 750, firstFrame: 0, confirmedAt: 600 },
+    { debounce: 600, preRoll: 400, hangover: 450, firstFrame: 0, confirmedAt: 400 },
+    { debounce: 160, preRoll: 1, hangover: 750, firstFrame: 0, confirmedAt: 200 },
+    { debounce: 600, preRoll: 0, hangover: 750, firstFrame: undefined, confirmedAt: 600 }
+  ])("preserves the candidate audio for %o", ({
+    debounce, preRoll, hangover, firstFrame, confirmedAt
+  }) => {
+    const config = resolveVadConfig({
+      adaptiveEnabled: "0",
+      startDebounceMs: String(debounce),
+      preRollMs: String(preRoll),
+      hangoverMs: String(hangover)
+    });
+    const engine = new AdaptiveVadEngine(config);
+    const frames: { durationMs: number; at: number }[] = [];
+    engine.reset(0);
+    for (let at = 0; at <= 650; at += LIVE_PCM_FRAME_MS) {
+      appendPreRollFrame(frames, { durationMs: LIVE_PCM_FRAME_MS, at }, config.preRollMs);
+      const { event } = engine.processFrame({
+        rms: 0.2, now: at, playbackActive: false, suppressStartsUntil: 0
+      });
+      if (event?.type === "speech_start") {
+        expect(event.startedAt).toBe(0);
+        expect(at).toBe(confirmedAt);
+        expect(frames[0]?.at).toBe(firstFrame);
+        if (firstFrame !== undefined) {
+          expect(frames.at(-1)?.at).toBe(at);
+        }
+        return;
+      }
+    }
+    expect.fail("expected speech start");
+  });
+});
+
+
+describe("PCM-timed speech onset", () => {
+  it("retains the candidate despite jitter in independently supplied callback times", () => {
+    const config = resolveVadConfig({ adaptiveEnabled: "0", startDebounceMs: "400", preRollMs: "400" });
+    const engine = new AdaptiveVadEngine(config);
+    const frames: { durationMs: number; index: number }[] = [];
+    engine.reset(0);
+    const times = [0, 50, 100, 150, 200, 250, 300, 350, 399, 450];
+    let confirmedAt = -1;
+    for (const [index, now] of times.entries()) {
+      appendPreRollFrame(frames, { durationMs: 50, index }, config.preRollMs);
+      const { event } = engine.processFrame({ rms: 0.2, durationMs: 50, now, playbackActive: false, suppressStartsUntil: 0 });
+      if (event?.type === "speech_start") {
+        confirmedAt = now;
+        expect(frames[0]?.index).toBe(0);
+        break;
+      }
+    }
+    expect(confirmedAt).toBe(399);
+  });
+
+  it.each([350, 400, 600])("retains the onset through 48 kHz fallback callbacks at %i ms debounce", (debounce) => {
+    const config = resolveVadConfig({ adaptiveEnabled: "0", startDebounceMs: String(debounce), preRollMs: "400" });
+    const engine = new AdaptiveVadEngine(config);
+    const resampler = new StreamingPcm16Resampler(48_000);
+    const buffer = new Pcm16FrameBuffer();
+    const frames: { durationMs: number; index: number }[] = [];
+    let index = 0;
+    let confirmed = false;
+    engine.reset(0);
+    for (let callback = 0; callback < 30 && !confirmed; callback += 1) {
+      const output = resampler.push(new Float32Array(2_048).fill(0.2));
+      for (const samples of buffer.push(output)) {
+        const durationMs = samples.length / LIVE_PCM_SAMPLE_RATE * 1_000;
+        appendPreRollFrame(frames, { durationMs, index: index++ }, config.preRollMs);
+        const rms = Math.sqrt(samples.reduce((sum, sample) => sum + (sample / 32768) ** 2, 0) / samples.length);
+        const { event } = engine.processFrame({ rms, durationMs, now: callback * 2_048 / 48, playbackActive: false, suppressStartsUntil: 0 });
+        if (event?.type === "speech_start") {
+          expect(frames[0]?.index).toBe(0);
+          confirmed = true;
+          break;
+        }
+      }
+    }
+    expect(confirmed).toBe(true);
   });
 });
