@@ -95,6 +95,9 @@ export class AdaptiveVadEngine implements SpeechDetector {
     const now = Math.max(frame.now, this.lastFrameAt);
     const frameGapMs = now - this.lastFrameAt;
     const frameDurationMs = clamp(frameGapMs, 0, MAX_OBSERVED_FRAME_MS);
+    const observedDurationMs = Number.isFinite(frame.durationMs)
+      ? clamp(frame.durationMs!, 0, MAX_OBSERVED_FRAME_MS)
+      : frameDurationMs;
     this.lastFrameAt = now;
 
     if (this.state === "calibrating") {
@@ -170,9 +173,7 @@ export class AdaptiveVadEngine implements SpeechDetector {
 
       // Count observed audio instead of callback intervals: scheduling jitter
       // can otherwise evict the onset before wall-clock debounce completes.
-      this.candidateAudioMs += Number.isFinite(frame.durationMs)
-        ? clamp(frame.durationMs!, 0, MAX_OBSERVED_FRAME_MS)
-        : frameDurationMs;
+      this.candidateAudioMs += observedDurationMs;
       if (this.candidateAudioMs >= this.startDebounceMs) {
         const startedAt = this.candidateStartedAt;
         this.state = "speaking";
@@ -187,16 +188,23 @@ export class AdaptiveVadEngine implements SpeechDetector {
       return this.result(rms, now, frame.playbackActive);
     }
 
-    if (now - this.turnStartedAt >= this.config.maxTurnMs) {
+    const { silenceThreshold, speechThreshold } = this.thresholds(false);
+    const elapsed = now - this.turnStartedAt;
+    if (elapsed >= this.config.maxTurnMs) {
+      // Apply the same voice threshold used below, but count only the part of
+      // the final frame up to the deadline. A long pause must not turn a brief
+      // sound into a completed speech turn simply because timeout won.
+      const threshold = this.state === "speaking" ? silenceThreshold : speechThreshold;
+      const boundaryDuration = Math.max(0, observedDurationMs - (elapsed - this.config.maxTurnMs));
+      const voicedDuration = this.voicedDurationMs + (rms >= threshold ? boundaryDuration : 0);
+      const event: SpeechDetectorEvent =
+        voicedDuration < this.config.minimumSpeechMs
+          ? { type: "speech_cancel", endedAt: now, reason: "too_short" }
+          : { type: "speech_end", endedAt: now, reason: "max_duration" };
       this.resetTurn();
-      return this.result(rms, now, false, {
-        type: "speech_end",
-        endedAt: now,
-        reason: "max_duration"
-      });
+      return this.result(rms, now, false, event);
     }
 
-    const { silenceThreshold, speechThreshold } = this.thresholds(false);
     if (this.state === "speaking") {
       if (rms >= silenceThreshold) {
         this.voicedDurationMs += frameDurationMs;
