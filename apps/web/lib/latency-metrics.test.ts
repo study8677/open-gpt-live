@@ -44,6 +44,33 @@ describe("latency metrics", () => {
     });
   });
 
+  it.each(["interrupted", "error"] as const)(
+    "ignores late playback after a request settles as %s",
+    (status) => {
+      const registry: LatencyRegistry = new Map();
+      beginLatencyRequest(registry, "voice", "live", 0);
+      markLatency(registry, "voice", "speechEndedAt", 100);
+      markLatency(registry, "voice", "finalTranscriptAt", 100);
+      markLatency(registry, "voice", "firstLlmDeltaAt", 225);
+      const settled = settleLatencyRequest(registry, "voice", status);
+
+      expect(settled?.sttFinalMs).toBe(0);
+      expect(markLatency(registry, "voice", "firstAudioPlaybackAt", 300))
+        .toStrictEqual(settled);
+      expect(registry.get("voice")?.firstAudioPlaybackAt).toBeUndefined();
+    }
+  );
+
+  it("allows playback to start after successful generation completes", () => {
+    const registry: LatencyRegistry = new Map();
+    beginLatencyRequest(registry, "voice", "ptt", 0);
+    markLatency(registry, "voice", "firstLlmDeltaAt", 225);
+    settleLatencyRequest(registry, "voice", "completed");
+
+    expect(markLatency(registry, "voice", "firstAudioPlaybackAt", 300))
+      .toMatchObject({ status: "completed", ttsFirstAudioMs: 75 });
+  });
+
   it("uses request start as the LLM baseline for text requests", () => {
     const registry: LatencyRegistry = new Map();
     beginLatencyRequest(registry, "text-1", "text", 50);

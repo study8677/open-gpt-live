@@ -1425,16 +1425,17 @@ function takeReadyTtsSegments(
 ): { segments: string[]; remainder: string } {
   const segments: string[] = [];
   let remainder = text;
+  const maxLength = Math.max(1, Math.floor(config.ttsSegmentMaxLength));
 
   while (remainder.length >= config.ttsSegmentMinLength) {
-    const boundary = findSegmentBoundary(remainder, config);
+    const boundary = findSegmentBoundary(remainder, config.ttsSegmentMinLength, maxLength);
     const splitAt =
       boundary >= config.ttsSegmentMinLength
         ? boundary
-        : remainder.length >= config.ttsSegmentMaxLength
-          ? config.ttsSegmentMaxLength
+        : remainder.length >= maxLength
+          ? findSafeForcedSplit(remainder, maxLength)
           : -1;
-    if (splitAt === -1) {
+    if (splitAt <= 0) {
       break;
     }
     segments.push(remainder.slice(0, splitAt).trim());
@@ -1446,21 +1447,39 @@ function takeReadyTtsSegments(
 
 function findSegmentBoundary(
   text: string,
-  config: Pick<GatewayConfig, "ttsSegmentMinLength" | "ttsSegmentMaxLength">
+  minLength: number,
+  maxLength: number
 ): number {
   const boundaryPattern = /[.!?。！？；;，,]\s*/g;
+  const window = text.slice(0, maxLength);
   let match: RegExpExecArray | null;
   let lastBoundary = -1;
-  while ((match = boundaryPattern.exec(text)) !== null) {
+  while ((match = boundaryPattern.exec(window)) !== null) {
+    // The punctuation itself must be inside the allowed window. Whitespace
+    // following it can be clipped to the limit and trimmed normally.
     const boundary = match.index + match[0].length;
-    if (boundary >= config.ttsSegmentMinLength) {
+    if (boundary >= minLength) {
       lastBoundary = boundary;
     }
-    if (boundary >= config.ttsSegmentMaxLength) {
-      break;
-    }
+    if (boundary === maxLength) break;
   }
   return lastBoundary;
+}
+
+function findSafeForcedSplit(text: string, maxLength: number): number {
+  const previous = text.charCodeAt(maxLength - 1);
+  const next = text.charCodeAt(maxLength);
+  const previousIsHigh = previous >= 0xd800 && previous <= 0xdbff;
+  const nextIsLow = next >= 0xdc00 && next <= 0xdfff;
+  if (previousIsHigh && (nextIsLow || maxLength === text.length)) {
+    // A high surrogate at the end of a streamed delta may still be awaiting
+    // its low surrogate. Retain it with the remainder, even at the limit.
+    if (maxLength > 1) return maxLength - 1;
+    // A one-unit limit cannot contain a surrogate pair: keep the complete
+    // code point instead of looping forever or emitting malformed text.
+    return nextIsLow ? 2 : 0;
+  }
+  return maxLength;
 }
 
 function validateConfig(config: GatewayConfig): void {

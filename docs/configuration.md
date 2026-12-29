@@ -104,6 +104,8 @@ Realtime STT expects PCM16, mono, 24 kHz input. It is an explicit opt-in because
 | `TTS_VOICE` | `alloy` | Voice sent to the provider. |
 | `TTS_FORMAT` | `mp3` | Requested audio format. `mp3` is the recommended browser path. |
 
+The Gateway splits assistant text into speech segments (defaults: 24 minimum and 240 maximum UTF-16 code units). Sentence punctuation is preferred within the maximum; otherwise a forced split preserves complete Unicode code points, even across streamed deltas. If an embedded Gateway is configured with a one-unit maximum, an indivisible surrogate pair may occupy two units.
+
 ## Browser and VAD
 
 `NEXT_PUBLIC_GATEWAY_WS_URL` defaults to `ws://localhost:8787`. Production pages served over HTTPS must use a `wss://` URL.
@@ -129,7 +131,7 @@ If adaptive calibration receives no nonzero frames for four seconds, Live Mode r
 | `NEXT_PUBLIC_VAD_MIN_SPEECH_MS` | `200` | Minimum accumulated voiced duration; short phrases remain usable while briefer sounds are cancelled rather than transcribed. |
 | `NEXT_PUBLIC_VAD_HANGOVER_MS` | `750` | Pause grace before a live turn ends. A paused turn resumes only after crossing the speech threshold, intentionally rejecting low-level noise. |
 | `NEXT_PUBLIC_VAD_MAX_TURN_MS` | `30000` | Maximum duration of one live turn; keeps `NEXT_PUBLIC_VAD_START_DEBOUNCE_MS` strictly lower so a turn cannot expire before starting. |
-| `NEXT_PUBLIC_VAD_PRE_ROLL_MS` | `400` | Audio retained before VAD confirmation so the first syllable is preserved. |
+| `NEXT_PUBLIC_VAD_PRE_ROLL_MS` | `400` | Audio retained before VAD confirmation. A positive value grows as needed to fit full 50 ms frames from speech detection through confirmation, up to the lower of 1,000 ms and hangover. If that limit is too short, the effective debounce is shortened. Set to `0` to disable buffering and keep the configured debounce within the maximum-turn limit. Audio before confirmation is then omitted. |
 | `NEXT_PUBLIC_VAD_PLAYBACK_THRESHOLD_MULTIPLIER` | `2.5` | Raises the speech threshold while TTS is playing. |
 | `NEXT_PUBLIC_VAD_PLAYBACK_SUPPRESS_AFTER_END_MS` | `300` | Prevents immediate self-triggering after playback. |
 

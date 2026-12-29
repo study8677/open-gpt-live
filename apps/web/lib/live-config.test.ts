@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_VAD_CONFIG,
+  normalizeMinimumSpeechMs,
   normalizeStartDebounceMs,
   resolveVadConfig
 } from "./live-config";
@@ -75,6 +76,18 @@ describe("resolveVadConfig", () => {
     expect(config.preRollMs).toBe(300);
   });
 
+  it("expands enabled pre-roll to hold the start and confirmation frames", () => {
+    expect(resolveVadConfig({ startDebounceMs: "600", preRollMs: "400" }))
+      .toMatchObject({ startDebounceMs: 600, preRollMs: 650 });
+    expect(resolveVadConfig({ startDebounceMs: "0", preRollMs: "1" }))
+      .toMatchObject({ startDebounceMs: 0, preRollMs: 100 });
+  });
+
+  it("bounds enabled debounce when the hangover cannot hold the required frames", () => {
+    expect(resolveVadConfig({ startDebounceMs: "999", maxTurnMs: "1000", hangoverMs: "475" }))
+      .toMatchObject({ startDebounceMs: 400, preRollMs: 450, maxTurnMs: 1_000 });
+  });
+
   it("falls back to the default debounce when start debounce reaches or exceeds max turn", () => {
     expect(
       resolveVadConfig({
@@ -99,10 +112,53 @@ describe("resolveVadConfig", () => {
     expect(
       resolveVadConfig({
         startDebounceMs: "999",
-        maxTurnMs: "1000"
+        maxTurnMs: "1000",
+        preRollMs: "0"
       })
     ).toMatchObject({
       startDebounceMs: 999,
+      maxTurnMs: 1_000
+    });
+  });
+
+  it("bounds minimum speech to max turn while allowing equality", () => {
+    expect(
+      resolveVadConfig({
+        minimumSpeechMs: "200",
+        maxTurnMs: "1000"
+      })
+    ).toMatchObject({
+      minimumSpeechMs: 200,
+      maxTurnMs: 1_000
+    });
+
+    expect(
+      resolveVadConfig({
+        minimumSpeechMs: "1000",
+        maxTurnMs: "1000"
+      })
+    ).toMatchObject({
+      minimumSpeechMs: 1_000,
+      maxTurnMs: 1_000
+    });
+
+    expect(
+      resolveVadConfig({
+        minimumSpeechMs: "1500",
+        maxTurnMs: "1000"
+      })
+    ).toMatchObject({
+      minimumSpeechMs: 1_000,
+      maxTurnMs: 1_000
+    });
+
+    expect(
+      resolveVadConfig({
+        minimumSpeechMs: "5000",
+        maxTurnMs: "1000"
+      })
+    ).toMatchObject({
+      minimumSpeechMs: 1_000,
       maxTurnMs: 1_000
     });
   });
@@ -120,5 +176,15 @@ describe("normalizeStartDebounceMs", () => {
     );
     expect(normalizeStartDebounceMs(120, 100)).toBe(99);
     expect(normalizeStartDebounceMs(0, 0)).toBe(0);
+  });
+});
+
+describe("normalizeMinimumSpeechMs", () => {
+  it("preserves values at or below maxTurnMs and clamps values above it", () => {
+    expect(normalizeMinimumSpeechMs(200, 1_000)).toBe(200);
+    expect(normalizeMinimumSpeechMs(1_000, 1_000)).toBe(1_000);
+    expect(normalizeMinimumSpeechMs(1_500, 1_000)).toBe(1_000);
+    expect(normalizeMinimumSpeechMs(5_000, 1_000)).toBe(1_000);
+    expect(normalizeMinimumSpeechMs(50, 0)).toBe(0);
   });
 });
