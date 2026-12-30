@@ -65,6 +65,7 @@ vi.mock("react", async (importOriginal) => ({
 type Props = {
   children?: ReactNode;
   role?: string;
+  value?: string;
   "aria-label"?: string;
   disabled?: boolean;
   onKeyDown?: (event: object) => void;
@@ -758,6 +759,37 @@ describe("live mode startup guard", () => {
     assert.equal(stopped, 1);
     assert.ok(descendants(tree).some(node => node.type === "button" && node.props.children === "Live experimental"));
   });
+});
+
+it("announces an immediate text failure once and clears it on a manual retry", () => {
+  const composer = () => {
+    const tree = hooks.render(Home);
+    const input = descendants(tree).find(node => node.props["aria-label"] === "Message");
+    const form = descendants(tree).find(node => node.type === "form");
+    assert.ok(input?.props.onChange && form?.props.onSubmit);
+    return { tree, input, submit: form.props.onSubmit };
+  };
+  const draft = "  Try once more  ";
+  const message = "The message was not sent because the gateway disconnected.";
+  const initial = composer();
+  initial.input.props.onChange?.({ target: { value: draft } });
+  socket.send.mockClear().mockImplementationOnce(() => { throw new Error("disconnected"); });
+  composer().submit({ preventDefault() {} });
+
+  const failed = composer();
+  assert.deepEqual(alerts(failed.tree).map(textOf), [message]);
+  assert.equal(failed.input.props.value, draft);
+  assert.equal(button(failed.tree, "Send").disabled, false);
+  assert.equal(socket.send.mock.calls.length, 1);
+
+  failed.submit({ preventDefault() {} });
+  const retried = composer();
+  assert.equal(socket.sent.length, 2);
+  assert.equal(socket.sent[1].type, "user.text");
+  assert.equal(socket.sent[1].text, draft.trim());
+  assert.equal(retried.input.props.value, "");
+  assert.deepEqual(alerts(retried.tree), []);
+  assert.ok(!textOf(retried.tree).includes(message));
 });
 
 describe("cancelled text replies", () => {
