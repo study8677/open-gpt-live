@@ -154,6 +154,7 @@ const noSignalMessage =
 export default function Home() {
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectNowRef = useRef<(() => void) | null>(null);
+  const reconnectButtonRef = useRef<HTMLButtonElement | null>(null);
   const reconnectFeedbackRef = useRef(INITIAL_RECONNECT_FEEDBACK);
   const pttRecordingRef = useRef<PushToTalkRecording | null>(null);
   const pttHoldRef = useRef<number | "keyboard" | null>(null);
@@ -277,6 +278,11 @@ export default function Home() {
           return;
         }
         const restoredConnection = reconnectAttempt > 0;
+        // Check focus before the connected render removes the button.
+        const reconnectButton = reconnectButtonRef.current;
+        if (restoredConnection && reconnectButton && reconnectButton.ownerDocument.activeElement === reconnectButton) {
+          textInputRef.current?.focus();
+        }
         reconnectAttempt = 0;
         setConnected(true);
         setConnectionStatus("connected");
@@ -1645,6 +1651,7 @@ export default function Home() {
         <span>Session: {sessionId ?? "pending"}</span>
         {!connected ? (
           <button
+            ref={reconnectButtonRef}
             className="secondary"
             type="button"
             onClick={() => reconnectNowRef.current?.()}
