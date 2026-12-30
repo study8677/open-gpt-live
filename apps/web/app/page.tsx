@@ -147,6 +147,7 @@ const recorderTimesliceMs = 250;
 const reconnectBaseDelayMs = 500;
 const reconnectMaximumDelayMs = 8_000;
 const noSignalTimeoutMs = 4_000;
+const textSendFailure = "The message was not sent because the gateway disconnected.";
 const noSignalMessage =
   "No microphone signal. Live Mode stopped. Check the input device, unmute it or raise the input level.";
 
@@ -638,7 +639,8 @@ export default function Home() {
       ]);
     });
     if (!sent) {
-      setError("The message was not sent because the gateway disconnected.");
+      setError(textSendFailure);
+      textInputRef.current?.focus();
     }
   }
 
@@ -1710,7 +1712,9 @@ export default function Home() {
         </div>
       ) : micError ? <p className="error" role="alert">{micError}</p> : null}
       {connectionNotice ? <p className="notice">{connectionNotice}</p> : null}
-      {error ? <p className="error">{error}</p> : null}
+      {error ? (
+        <p className="error" role={error === textSendFailure ? "alert" : undefined}>{error}</p>
+      ) : null}
 
       <form
         className="composer"

@@ -22,6 +22,10 @@ The audio paths depend on browser APIs:
 
 The UI automatically falls back to text input when microphone capture is unavailable. Unsupported or unverified browsers are not advertised as fully supported.
 
+If the connection fails while sending a text message, the composer keeps the draft,
+returns focus to the input, and announces the error. Use Send to retry after
+reconnection. The app never resends the draft automatically.
+
 ## Firefox smoke results
 
 On 2026-12-13, Playwright 1.66.0 ran its bundled Firefox 162.0 headless
