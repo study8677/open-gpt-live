@@ -84,6 +84,8 @@ interface OpenAIChatCompletionChunk {
   }>;
 }
 
+const HOSTED_CHAT_MODEL = "gpt-6-luna";
+
 export class OpenAILLMProvider implements LLMProvider {
   private readonly apiKey: string;
   private readonly baseUrl: string;
@@ -96,14 +98,16 @@ export class OpenAILLMProvider implements LLMProvider {
         "https://api.openai.com/v1"
     );
     this.model =
-      firstNonEmpty(config.model, process.env.OPENAI_MODEL) ?? "gpt-4o-mini";
+      firstNonEmpty(config.model, process.env.OPENAI_MODEL) ??
+      (isOpenAIHostedUrl(this.baseUrl) ? HOSTED_CHAT_MODEL : "gpt-4o-mini");
   }
 
   async *streamText(
     messages: LLMMessage[],
     options: ProviderCallOptions = {}
   ): AsyncIterable<LLMStreamChunk> {
-    if (!this.apiKey && isOpenAIHostedUrl(this.baseUrl)) {
+    const hosted = isOpenAIHostedUrl(this.baseUrl);
+    if (!this.apiKey && hosted) {
       throw new Error("OPENAI_API_KEY is required");
     }
 
@@ -116,7 +120,8 @@ export class OpenAILLMProvider implements LLMProvider {
       body: JSON.stringify({
         model: this.model,
         messages,
-        stream: true
+        stream: true,
+        ...(hosted && this.model === HOSTED_CHAT_MODEL ? { reasoning_effort: "none" } : {})
       }),
       signal: options.signal
     });

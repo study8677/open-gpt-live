@@ -71,7 +71,11 @@ This experimental profile points the HTTP adapters at Ollama and Speaches. Expli
 | `LOG_LEVEL` | `info` | Minimum structured log level: `debug`, `info`, `warn`, or `error`. |
 | `OPENAI_API_KEY` | none | LLM credential. Required for `api.openai.com`; optional for an explicit self-hosted HTTP base URL. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible HTTP base URL used by the LLM and fallback providers. |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Chat Completions model. |
+| `OPENAI_MODEL` | `gpt-6-luna` on `api.openai.com`, `gpt-4o-mini` elsewhere | Chat Completions model. A nonempty value overrides the default. |
+
+If your hosted `.env` still sets `OPENAI_MODEL=gpt-4o-mini`, clear it or choose a supported model before [January 14, 2027](https://developers.openai.com/api/docs/deprecations). For a compatible server, set the model it serves. The local AI profile continues to select its Ollama model.
+
+Hosted [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) uses streamed Chat Completions with `reasoning_effort: "none"` to avoid a reasoning step before spoken replies. Other models and custom servers receive the existing request fields only. The adapter leaves the output limit to the provider (up to 128,000 output tokens for Luna).
 
 ## Batch STT
 
