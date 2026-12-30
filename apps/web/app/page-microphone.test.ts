@@ -761,6 +761,51 @@ describe("live mode startup guard", () => {
   });
 });
 
+describe("reconnect keyboard focus", () => {
+  function attach(node: Element, target: object) {
+    // The hook harness renders React 18 elements without mounting a DOM.
+    const ref = (node as Element & { ref: { current: unknown } }).ref;
+    assert.ok(ref);
+    ref.current = target;
+  }
+
+  for (const scenario of ["focused", "moved", "failed", "initial"]) {
+    it(`restores focus only on a successful reconnect with the button still focused (${scenario})`, () => {
+      if (scenario === "initial") {
+        hooks.reset();
+      } else {
+        socket.dispatchEvent(new Event("close"));
+      }
+      const tree = hooks.render(Home);
+      const reconnect = descendants(tree).find(node => node.props.children === "Reconnect now");
+      const message = descendants(tree).find(node => node.props["aria-label"] === "Message");
+      assert.ok(reconnect && message);
+      const ownerDocument = { activeElement: {} };
+      const control = { ownerDocument };
+      const focus = vi.fn();
+      attach(reconnect, control);
+      attach(message, { focus });
+      ownerDocument.activeElement = control;
+      message.props.onChange?.({ target: { value: "Unsent draft" } });
+
+      if (scenario !== "initial") reconnect.props.onClick?.();
+      if (scenario === "moved") ownerDocument.activeElement = {};
+      if (scenario === "failed") {
+        socket.dispatchEvent(new Event("error"));
+        socket.dispatchEvent(new Event("close"));
+      } else {
+        socket.open();
+      }
+
+      const next = hooks.render(Home);
+      assert.equal(focus.mock.calls.length, scenario === "focused" ? 1 : 0);
+      assert.equal(textOf(next).includes("Reconnect now"), scenario === "failed");
+      assert.equal(descendants(next).find(node => node.props["aria-label"] === "Message")?.props.value, "Unsent draft");
+      assert.ok(!socket.sent.some(frame => frame.type === "user.text"));
+    });
+  }
+});
+
 it("announces an immediate text failure once and clears it on a manual retry", () => {
   const composer = () => {
     const tree = hooks.render(Home);
