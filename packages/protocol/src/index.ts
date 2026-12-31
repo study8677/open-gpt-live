@@ -20,12 +20,14 @@ export type WsEvent = (typeof WS_EVENTS)[keyof typeof WS_EVENTS];
 export interface ClientSessionStartMessage {
   type: typeof WS_EVENTS.SESSION_START;
   sessionId?: string;
+  speechOnlyErrors?: boolean;
 }
 
 export interface ServerSessionStartMessage {
   type: typeof WS_EVENTS.SESSION_START;
   sessionId: string;
   status: "ready";
+  speechOnlyErrors?: boolean;
 }
 
 export interface UserTextMessage {
@@ -177,8 +179,12 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       if (!isOptionalNonEmptyString(input.sessionId)) {
         return invalid("session.start sessionId must be a non-empty string");
       }
+      if (!isOptionalBoolean(input.speechOnlyErrors)) {
+        return invalid("session.start speechOnlyErrors must be a boolean");
+      }
       return valid({
         type: WS_EVENTS.SESSION_START,
+        ...(input.speechOnlyErrors === undefined ? {} : { speechOnlyErrors: input.speechOnlyErrors }),
         ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId })
       });
 
@@ -310,8 +316,12 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
     if (!isNonEmptyString(input.sessionId) || input.status !== "ready") {
       return invalidServer("session.start requires sessionId and ready status");
     }
+    if (!isOptionalBoolean(input.speechOnlyErrors)) {
+      return invalidServer("session.start speechOnlyErrors must be a boolean");
+    }
     return validServer({
       type: WS_EVENTS.SESSION_START,
+      ...(input.speechOnlyErrors === undefined ? {} : { speechOnlyErrors: input.speechOnlyErrors }),
       sessionId: input.sessionId,
       status: "ready"
     });

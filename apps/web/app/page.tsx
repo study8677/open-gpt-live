@@ -380,6 +380,9 @@ export default function Home() {
 
   function handleServerMessage(message: ServerMessage): void {
     if (message.type === WS_EVENTS.SESSION_START) {
+      if (message.speechOnlyErrors && socketRef.current) {
+        sendRaw(socketRef.current, { type: WS_EVENTS.SESSION_START, speechOnlyErrors: true });
+      }
       setSessionId(message.sessionId);
       const nextFeedback = applySessionStartFeedback(
         reconnectFeedbackRef.current

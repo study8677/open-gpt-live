@@ -1124,6 +1124,90 @@ test("LLM errors clear the active run before the next request", async () => {
   });
 });
 
+test("the gateway rejects a malformed speech capability", async () => {
+  await withGateway(defaultProviders(), {}, async (client) => {
+    client.send({ type: WS_EVENTS.SESSION_START, speechOnlyErrors: "true" });
+    await client.waitFor((m) => m.type === "error" && m.message.includes("speechOnlyErrors"));
+  });
+});
+
+test.each(["early", "late", "interrupt"])(
+  "legacy browser transcript and history stay consistent after speech fails (%s)",
+  async (scenario) => {
+    const calls: LLMMessage[][] = [];
+    let release!: () => void;
+    const secondDelta = new Promise<void>((resolve) => { release = resolve; });
+    const llm: LLMProvider = {
+      async *streamText(messages, options) {
+        calls.push([...messages]);
+        if (calls.length > 1) {
+          yield { delta: "Retry." };
+          return;
+        }
+        yield { delta: "First. " };
+        if (scenario !== "late") {
+          await Promise.race([secondDelta, waitForAbort(options?.signal)]);
+        }
+        if (!options?.signal?.aborted) yield { delta: "Second." };
+      }
+    };
+    let attempts = 0;
+    const tts: TTSProvider = {
+      async *synthesize() {
+        if (++attempts === 1) throw new Error("mock TTS failed");
+        yield audioOutput([1]);
+      }
+    };
+    const entries: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const config = {
+      logger: captureLogger(entries),
+      ttsSegmentMinLength: scenario === "late" ? 100 : 1,
+      ttsSegmentMaxLength: 240
+    };
+    await withGateway(defaultProviders({ llm, tts }), config, async (client) => {
+      const requestId = "legacy";
+      const interrupted = scenario === "interrupt";
+      client.send({ type: WS_EVENTS.USER_TEXT, requestId, text: "hello" });
+      await waitUntil(() => entries.some((entry) => entry.event === "tts.failed"));
+      if (interrupted) {
+        client.send({ type: WS_EVENTS.INTERRUPT, requestId, reason: "stop" });
+      } else {
+        release();
+      }
+      await client.waitFor(isDone(requestId, interrupted ? "interrupted" : "stop"));
+      await client.waitFor((m) => m.type === WS_EVENTS.TTS_END && m.requestId === requestId);
+      client.send({ type: WS_EVENTS.USER_TEXT, requestId: "next", text: "again" });
+      await client.waitFor(
+        (m) => m.type === WS_EVENTS.TTS_END && m.requestId === "next" && m.reason === "stop"
+      );
+
+      // The previous browser settles on either error and ignores subsequent deltas.
+      let visible = "";
+      for (const m of client.messages) {
+        if (!("requestId" in m) || m.requestId !== requestId) continue;
+        if (m.type === "error" || m.type === WS_EVENTS.TTS_END) break;
+        if (m.type === WS_EVENTS.LLM_DELTA) visible += m.delta;
+      }
+      assert.deepEqual(
+        calls[1].filter((m) => m.role === "assistant").map((m) => m.content),
+        interrupted ? [] : [visible]
+      );
+      assert.equal(visible, interrupted ? "First. " : "First. Second.");
+      assert.equal(attempts, 2);
+      const terminal = typesFor(client.messages, requestId).filter(
+        (type) => type === WS_EVENTS.LLM_DONE || type === "error" || type === WS_EVENTS.TTS_END
+      );
+      assert.deepEqual(terminal, [
+        WS_EVENTS.LLM_DONE, ...(interrupted ? [] : ["error"]), WS_EVENTS.TTS_END
+      ]);
+      assert.ok(client.messages.some((m) =>
+        m.type === WS_EVENTS.TTS_END && m.requestId === requestId &&
+        m.reason === (interrupted ? "interrupted" : "error")
+      ));
+    });
+  }
+);
+
 test.each(["continue", "interrupt"])(
   "an early speech failure leaves text available to %s",
   async (action) => {
@@ -1153,6 +1237,7 @@ test.each(["continue", "interrupt"])(
 
     const segments = { ttsSegmentMinLength: 1, ttsSegmentMaxLength: 8 };
     await withGateway(defaultProviders({ llm, tts }), segments, async (client) => {
+      client.enableSpeechOnlyErrors();
       const requestId = "early";
       client.send({ type: WS_EVENTS.USER_TEXT, requestId, text: "hello" });
       await client.waitFor(
@@ -1194,6 +1279,7 @@ test("a late speech failure ends only speech and the next turn can play", async 
   };
 
   await withGateway(defaultProviders({ tts }), {}, async (client) => {
+    client.enableSpeechOnlyErrors();
     client.send({
       type: WS_EVENTS.USER_TEXT,
       requestId: "tts-error",
@@ -1341,6 +1427,11 @@ class TestClient {
     await once(socket, "open");
     await client.waitFor((message) => message.type === WS_EVENTS.SESSION_START);
     return client;
+  }
+
+  enableSpeechOnlyErrors(): void {
+    assert.ok(this.messages.some((m) => m.type === WS_EVENTS.SESSION_START && m.speechOnlyErrors));
+    this.send({ type: WS_EVENTS.SESSION_START, speechOnlyErrors: true });
   }
 
   send(value: unknown): void {

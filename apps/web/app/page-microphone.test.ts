@@ -863,8 +863,32 @@ describe("text reply lifecycle", () => {
       .map(node => textOf(node));
   }
 
+  it("keeps request errors terminal with an older gateway", () => {
+    receive({ type: "session.start", sessionId: "legacy", status: "ready" });
+    assert.deepEqual(socket.sent, []);
+    const requestId = send("Question");
+    receive({ type: "llm.delta", requestId, delta: "First." });
+    receive({ type: "tts.start", requestId, format: "mp3", mimeType: "audio/mpeg" });
+    receive({ type: "error", requestId, message: "Old gateway failure" });
+    receive({ type: "llm.done", requestId, reason: "error" });
+    receive({ type: "tts.end", requestId, reason: "error" });
+    receive({ type: "llm.delta", requestId, delta: "Too late" });
+    assert.deepEqual(transcript(), ["YouQuestion", "AssistantFirst."]);
+    assert.ok(textOf(hooks.render(Home)).includes("Old gateway failure"));
+    assert.equal(button(hooks.render(Home), "Stop").disabled, true);
+    send("Retry");
+  });
+
+  it("rejects a malformed speech capability without opting in", () => {
+    receive({ type: "session.start", sessionId: "bad", status: "ready", speechOnlyErrors: "true" });
+    assert.deepEqual(socket.sent, []);
+    assert.ok(textOf(hooks.render(Home)).includes("invalid gateway message"));
+  });
+
   for (const early of [true, false]) {
     it(`keeps the answer when speech fails ${early ? "before" : "after"} text finishes`, () => {
+      receive({ type: "session.start", sessionId: "new", status: "ready", speechOnlyErrors: true });
+      assert.deepEqual(socket.sent, [{ type: "session.start", speechOnlyErrors: true }]);
       const requestId = send("Question");
       receive({ type: "llm.delta", requestId, delta: "First. " });
       if (!early) receive({ type: "llm.done", requestId, reason: "stop" });
