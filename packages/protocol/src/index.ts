@@ -1,3 +1,7 @@
+export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const MAX_METADATA_LENGTH = 256;
+const MAX_TEXT_LENGTH = 65_536;
+
 export const WS_EVENTS = {
   SESSION_START: "session.start",
   USER_TEXT: "user.text",
@@ -170,14 +174,14 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
     return invalid("message must be a JSON object");
   }
 
-  if (typeof input.type !== "string" || input.type.length === 0) {
-    return invalid("type must be a non-empty string");
+  if (!isMetadata(input.type)) {
+    return invalid("type must be a non-empty string of at most 256 characters");
   }
 
   switch (input.type) {
     case WS_EVENTS.SESSION_START:
-      if (!isOptionalNonEmptyString(input.sessionId)) {
-        return invalid("session.start sessionId must be a non-empty string");
+      if (!isOptionalMetadata(input.sessionId)) {
+        return invalid("session.start sessionId must be a non-empty string of at most 256 characters");
       }
       if (!isOptionalBoolean(input.speechOnlyErrors)) {
         return invalid("session.start speechOnlyErrors must be a boolean");
@@ -192,8 +196,11 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       if (typeof input.text !== "string") {
         return invalid("user.text text must be a string");
       }
-      if (!isOptionalNonEmptyString(input.requestId)) {
-        return invalid("user.text requestId must be a non-empty string");
+      if (!input.text.trim() || input.text.length > MAX_TEXT_LENGTH) {
+        return invalid("user.text requires non-empty text of at most 65536 characters");
+      }
+      if (!isOptionalMetadata(input.requestId)) {
+        return invalid("user.text requestId must be a non-empty string of at most 256 characters");
       }
       return valid({
         type: WS_EVENTS.USER_TEXT,
@@ -202,14 +209,14 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       });
 
     case WS_EVENTS.AUDIO_CHUNK:
-      if (!isNonEmptyString(input.requestId)) {
-        return invalid("audio.chunk requestId must be a non-empty string");
+      if (!isMetadata(input.requestId)) {
+        return invalid("audio.chunk requestId must be a non-empty string of at most 256 characters");
       }
       if (!isOptionalString(input.chunk)) {
         return invalid("audio.chunk chunk must be a string");
       }
-      if (!isNonEmptyString(input.mimeType)) {
-        return invalid("audio.chunk mimeType must be a non-empty string");
+      if (!isMetadata(input.mimeType)) {
+        return invalid("audio.chunk mimeType must be a non-empty string of at most 256 characters");
       }
       if (!isNonNegativeInteger(input.sequence)) {
         return invalid("audio.chunk sequence must be a non-negative integer");
@@ -219,6 +226,9 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       }
       if (!isOptionalEnum(input.turnMode, ["ptt", "live"] as const)) {
         return invalid("audio.chunk turnMode must be ptt or live");
+      }
+      if (!(input.isFinal && !input.chunk) && !isAudioData(input.chunk)) {
+        return invalid("audio.chunk requires non-empty base64 audio up to 25 MiB or a final marker");
       }
       return valid({
         type: WS_EVENTS.AUDIO_CHUNK,
@@ -231,17 +241,17 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       });
 
     case WS_EVENTS.VAD_SPEECH_START:
-      if (!isNonEmptyString(input.requestId)) {
-        return invalid("vad.speech_start requestId must be a non-empty string");
+      if (!isMetadata(input.requestId)) {
+        return invalid("vad.speech_start requestId must be a non-empty string of at most 256 characters");
       }
       if (input.turnMode !== "live") {
         return invalid("vad.speech_start turnMode must be live");
       }
-      if (!isFiniteNumber(input.startedAt)) {
-        return invalid("vad.speech_start startedAt must be a finite number");
+      if (!isNonNegativeNumber(input.startedAt)) {
+        return invalid("vad.speech_start startedAt must be a finite non-negative number");
       }
-      if (!isOptionalFiniteNumber(input.rms)) {
-        return invalid("vad.speech_start rms must be a finite number");
+      if (!isOptionalNonNegativeNumber(input.rms)) {
+        return invalid("vad.speech_start rms must be a finite non-negative number");
       }
       return valid({
         type: WS_EVENTS.VAD_SPEECH_START,
@@ -252,14 +262,14 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       });
 
     case WS_EVENTS.VAD_SPEECH_END:
-      if (!isNonEmptyString(input.requestId)) {
-        return invalid("vad.speech_end requestId must be a non-empty string");
+      if (!isMetadata(input.requestId)) {
+        return invalid("vad.speech_end requestId must be a non-empty string of at most 256 characters");
       }
-      if (!isFiniteNumber(input.endedAt)) {
-        return invalid("vad.speech_end endedAt must be a finite number");
+      if (!isNonNegativeNumber(input.endedAt)) {
+        return invalid("vad.speech_end endedAt must be a finite non-negative number");
       }
-      if (!isOptionalFiniteNumber(input.durationMs)) {
-        return invalid("vad.speech_end durationMs must be a finite number");
+      if (!isOptionalNonNegativeNumber(input.durationMs)) {
+        return invalid("vad.speech_end durationMs must be a finite non-negative number");
       }
       if (!isEnum(input.reason, ["silence", "manual", "cancelled"] as const)) {
         return invalid("vad.speech_end reason must be silence, manual, or cancelled");
@@ -273,11 +283,14 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       });
 
     case WS_EVENTS.INTERRUPT:
-      if (!isOptionalNonEmptyString(input.requestId)) {
-        return invalid("interrupt requestId must be a non-empty string");
+      if (!isOptionalMetadata(input.requestId)) {
+        return invalid("interrupt requestId must be a non-empty string of at most 256 characters");
       }
-      if (!isOptionalString(input.reason)) {
-        return invalid("interrupt reason must be a string");
+      if (
+        input.reason !== undefined &&
+        (typeof input.reason !== "string" || input.reason.length > MAX_METADATA_LENGTH)
+      ) {
+        return invalid("interrupt reason must be a string of at most 256 characters");
       }
       return valid({
         type: WS_EVENTS.INTERRUPT,
@@ -286,8 +299,8 @@ export function parseClientMessage(input: unknown): ClientMessageValidationResul
       });
 
     case WS_EVENTS.PLAYBACK_ACK:
-      if (!isNonEmptyString(input.requestId)) {
-        return invalid("playback.ack requestId must be a non-empty string");
+      if (!isMetadata(input.requestId)) {
+        return invalid("playback.ack requestId must be a non-empty string of at most 256 characters");
       }
       if (input.sequence !== undefined && !isNonNegativeInteger(input.sequence)) {
         return invalid("playback.ack sequence must be a non-negative integer");
@@ -308,12 +321,12 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
   if (!isRecord(input)) {
     return invalidServer("message must be a JSON object");
   }
-  if (typeof input.type !== "string" || input.type.length === 0) {
-    return invalidServer("type must be a non-empty string");
+  if (!isMetadata(input.type)) {
+    return invalidServer("type must be a non-empty string of at most 256 characters");
   }
 
   if (input.type === WS_EVENTS.SESSION_START) {
-    if (!isNonEmptyString(input.sessionId) || input.status !== "ready") {
+    if (!isMetadata(input.sessionId) || input.status !== "ready") {
       return invalidServer("session.start requires sessionId and ready status");
     }
     if (!isOptionalBoolean(input.speechOnlyErrors)) {
@@ -328,7 +341,7 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
   }
 
   if (input.type === WS_EVENTS.LLM_DELTA) {
-    if (!isNonEmptyString(input.requestId) || typeof input.delta !== "string") {
+    if (!isMetadata(input.requestId) || typeof input.delta !== "string" || !input.delta.length) {
       return invalidServer("llm.delta requires requestId and string delta");
     }
     return validServer({
@@ -340,7 +353,7 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
 
   if (input.type === WS_EVENTS.LLM_DONE) {
     if (
-      !isNonEmptyString(input.requestId) ||
+      !isMetadata(input.requestId) ||
       !isEnum(input.reason, ["stop", "interrupted", "error"] as const)
     ) {
       return invalidServer("llm.done requires requestId and a valid reason");
@@ -354,8 +367,8 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
 
   if (input.type === WS_EVENTS.TRANSCRIPT_PARTIAL) {
     if (
-      !isNonEmptyString(input.requestId) ||
-      typeof input.text !== "string" ||
+      !isMetadata(input.requestId) ||
+      !isNonEmptyString(input.text) ||
       !isNonNegativeInteger(input.sequence) ||
       !isOptionalBoolean(input.isStable)
     ) {
@@ -373,7 +386,7 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
   }
 
   if (input.type === WS_EVENTS.TRANSCRIPT_FINAL) {
-    if (!isNonEmptyString(input.requestId) || typeof input.text !== "string") {
+    if (!isMetadata(input.requestId) || !isNonEmptyString(input.text)) {
       return invalidServer("transcript.final requires requestId and string text");
     }
     return validServer({
@@ -385,10 +398,10 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
 
   if (input.type === WS_EVENTS.TTS_START) {
     if (
-      !isNonEmptyString(input.requestId) ||
-      !isOptionalNonEmptyString(input.voice) ||
-      !isNonEmptyString(input.format) ||
-      !isNonEmptyString(input.mimeType)
+      !isMetadata(input.requestId) ||
+      !isOptionalMetadata(input.voice) ||
+      !isMetadata(input.format) ||
+      !isMetadata(input.mimeType)
     ) {
       return invalidServer(
         "tts.start requires requestId, format, mimeType, and optional voice"
@@ -405,16 +418,16 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
 
   if (input.type === WS_EVENTS.TTS_CHUNK) {
     if (
-      !isNonEmptyString(input.requestId) ||
+      !isMetadata(input.requestId) ||
       !isNonNegativeInteger(input.sequence) ||
-      typeof input.chunk !== "string" ||
-      !isNonEmptyString(input.mimeType) ||
+      !isAudioData(input.chunk) ||
+      !isMetadata(input.mimeType) ||
       (input.segmentIndex !== undefined &&
         !isNonNegativeInteger(input.segmentIndex)) ||
       !isOptionalBoolean(input.isFinal)
     ) {
       return invalidServer(
-        "tts.chunk requires requestId, sequence, chunk, mimeType, and valid optional fields"
+        "tts.chunk requires requestId, sequence, base64 chunk up to 25 MiB, mimeType, and valid optional segmentIndex and isFinal"
       );
     }
     return validServer({
@@ -432,7 +445,7 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
 
   if (input.type === WS_EVENTS.TTS_END) {
     if (
-      !isNonEmptyString(input.requestId) ||
+      !isMetadata(input.requestId) ||
       !isEnum(input.reason, ["stop", "interrupted", "error"] as const)
     ) {
       return invalidServer("tts.end requires requestId and a valid reason");
@@ -446,7 +459,7 @@ export function parseServerMessage(input: unknown): ServerMessageValidationResul
 
   if (input.type === "error") {
     if (
-      !isOptionalNonEmptyString(input.requestId) ||
+      !isOptionalMetadata(input.requestId) ||
       !isNonEmptyString(input.message)
     ) {
       return invalidServer("error requires message and optional requestId");
@@ -478,31 +491,54 @@ function invalidServer(error: string): ServerMessageValidationResult {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
+  return typeof value === "string" && value.trim().length > 0;
 }
 
 function isOptionalString(value: unknown): value is string | undefined {
   return value === undefined || typeof value === "string";
 }
 
-function isOptionalNonEmptyString(value: unknown): value is string | undefined {
-  return value === undefined || isNonEmptyString(value);
+export function isMetadata(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_METADATA_LENGTH && value.trim().length > 0;
 }
 
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
+function isOptionalMetadata(value: unknown): value is string | undefined {
+  return value === undefined || isMetadata(value);
 }
 
-function isOptionalFiniteNumber(value: unknown): value is number | undefined {
-  return value === undefined || isFiniteNumber(value);
+// Check standard base64 without allocating decoded audio in the browser or
+// relying on Buffer.from, which silently discards malformed input.
+function isAudioData(value: unknown): value is string {
+  if (typeof value !== "string" || !value || value.length > 4 * Math.ceil(MAX_AUDIO_BYTES / 3)) {
+    return false;
+  }
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  const length = value.length - padding;
+  if (padding && value.length % 4 !== 0) return false;
+  if (length % 4 === 1 || Math.floor(length * 3 / 4) > MAX_AUDIO_BYTES) return false;
+  if (/[^A-Za-z0-9+/]/.test(value.slice(0, length))) return false;
+  // Any unused bits of the last sextet must be zero.
+  if (length % 4 === 2) return /[AQgw]/.test(value[length - 1]);
+  if (length % 4 === 3) return /[AEIMQUYcgkosw048]/.test(value[length - 1]);
+  return true;
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isOptionalNonNegativeNumber(value: unknown): value is number | undefined {
+  return value === undefined || isNonNegativeNumber(value);
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isOptionalBoolean(value: unknown): value is boolean | undefined {

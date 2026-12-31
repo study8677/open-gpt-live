@@ -62,6 +62,9 @@ export interface StreamingSTTProvider {
  */
 export interface StreamingSTTWebSocket {
   readonly readyState: number;
+  readonly bufferedAmount?: number;
+  off?(event: string, listener: (...args: never[]) => void): this;
+  terminate?(): void;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   on(event: "open", listener: () => void): this;
@@ -199,8 +202,7 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
   private opened = false;
   private initialized = false;
   private closed = false;
-  private closeRequested = false;
-  private transportErrorObserved = false;
+  private readonly completed = new Set<string>();
   private hasUncommittedAudio = false;
   private abortHandler?: () => void;
 
@@ -213,34 +215,38 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
       this.rejectReady = reject;
     });
 
-    socket.on("open", () => this.handleOpen());
-    socket.on("message", (data) => this.handleMessage(data));
-    socket.on("error", (error) => this.handleSocketError(error));
-    socket.on("close", (code, reason) =>
-      this.handleSocketClose(code, reason)
-    );
-
-    if (socket.readyState === 1) {
-      queueMicrotask(() => this.handleOpen());
-    }
+    socket.on("open", this.onOpen);
+    socket.on("message", this.onMessage);
+    socket.on("error", this.onError);
+    socket.on("close", this.onClose);
   }
 
-  async initialize(): Promise<void> {
-    if (this.config.signal?.aborted) {
-      this.close();
-      throw abortError();
-    }
+  private readonly onOpen = () => this.handleOpen();
+  private readonly onMessage = (data: unknown) => this.handleMessage(data);
+  private readonly onError = (error: unknown) => this.handleSocketError(error);
+  private readonly onClose = (code: number, reason: unknown) => this.handleSocketClose(code, reason);
 
+  async initialize(): Promise<void> {
     this.abortHandler = () => {
       this.rejectReady(abortError());
       this.close(1000, "aborted");
     };
-    this.config.signal?.addEventListener("abort", this.abortHandler, {
-      once: true
-    });
+    this.config.signal?.addEventListener("abort", this.abortHandler, { once: true });
+    // A synchronous factory abort takes precedence over the returned socket state.
+    if (this.config.signal?.aborted) {
+      this.abortHandler();
+    } else if (this.socket.readyState === 1) {
+      queueMicrotask(this.onOpen);
+    } else if (this.socket.readyState > 1) {
+      this.rejectReady(new Error("Realtime STT socket is already closing or closed"));
+    }
 
+    const timer = setTimeout(() => {
+      this.rejectReady(new Error("Realtime STT connection timed out"));
+    }, 15_000);
     try {
       await this.ready;
+      if (this.config.signal?.aborted) throw abortError();
       this.assertOpen();
       this.send({
         type: "session.update",
@@ -262,18 +268,21 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
           }
         }
       });
+      if (this.config.signal?.aborted) throw abortError();
+      this.assertOpen();
       this.initialized = true;
     } catch (error) {
-      this.removeAbortHandler();
       this.close();
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   appendAudio(audio: Uint8Array): void {
     this.assertActive();
-    if (audio.byteLength === 0) {
-      return;
+    if (!(audio instanceof Uint8Array) || !audio.byteLength || audio.byteLength % 2 !== 0) {
+      throw new Error("Realtime STT requires non-empty PCM16 audio with an even byte length");
     }
     if (audio.byteLength > OPENAI_REALTIME_MAX_APPEND_BYTES) {
       throw new Error(
@@ -281,6 +290,10 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
       );
     }
 
+    if ((this.socket.bufferedAmount ?? 0) + 4 * Math.ceil(audio.byteLength / 3) >
+        4 * Math.ceil(OPENAI_REALTIME_MAX_APPEND_BYTES / 3)) {
+      throw new Error("Realtime STT WebSocket send buffer is full");
+    }
     this.send({
       type: "input_audio_buffer.append",
       audio: Buffer.from(
@@ -307,17 +320,42 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
       return;
     }
 
-    this.closeRequested = true;
+    this.finish(true);
+    this.closeSocket(code, reason);
+  }
+
+  private finish(discard: boolean): void {
     this.closed = true;
     this.removeAbortHandler();
     this.rejectReady(new Error("Realtime STT session closed before connecting"));
-    this.events.end();
+    this.events.end(discard);
+    this.socket.off?.("open", this.onOpen);
+    this.socket.off?.("message", this.onMessage);
+    this.socket.off?.("error", this.onError);
+    this.socket.off?.("close", this.onClose);
+  }
 
+  private closeSocket(code: number, reason: string): void {
+    if (this.socket.readyState === 3) return;
+    // ws emits an asynchronous error when closing during the handshake.
+    // Keep a temporary guard without retaining the session.
+    const socket = this.socket;
+    const ignore = () => {};
+    const cleanup = () => {
+      socket.off?.("error", ignore);
+      socket.off?.("close", cleanup);
+    };
+    if (socket.off) socket.on("error", ignore).on("close", cleanup);
     try {
-      this.socket.close(code, reason);
+      socket.close(code, reason);
     } catch {
-      // The socket may already be closed. Session close is intentionally idempotent.
+      try {
+        socket.terminate?.();
+      } catch {
+        // Best effort when the transport itself failed.
+      }
     }
+    if (socket.readyState !== 2) cleanup();
   }
 
   [Symbol.asyncIterator](): AsyncIterator<StreamingSTTEvent> {
@@ -340,53 +378,49 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
     let event: OpenAIRealtimeServerEvent;
     try {
       event = JSON.parse(webSocketMessageToText(data)) as OpenAIRealtimeServerEvent;
-    } catch (error) {
+      if (!event || typeof event.type !== "string" || !event.type) {
+        throw new Error("Missing event type");
+      }
+    } catch {
       this.events.push({
         type: "error",
         code: "invalid_server_event",
-        message: `OpenAI Realtime STT returned invalid JSON: ${errorMessage(error)}`
+        message: "OpenAI Realtime STT returned invalid JSON or event type"
       });
       return;
     }
 
     const providerEventId = optionalString(event.event_id);
     switch (event.type) {
-      case "conversation.item.input_audio_transcription.delta": {
-        if (
-          typeof event.item_id !== "string" ||
-          typeof event.content_index !== "number" ||
-          typeof event.delta !== "string"
-        ) {
-          this.events.push(invalidTranscriptionEvent(event.type, providerEventId));
-          return;
-        }
-        this.events.push({
-          type: "delta",
-          itemId: event.item_id,
-          contentIndex: event.content_index,
-          delta: event.delta,
-          ...(providerEventId ? { providerEventId } : {})
-        });
-        return;
-      }
+      case "conversation.item.input_audio_transcription.delta":
       case "conversation.item.input_audio_transcription.completed": {
+        const isDelta = event.type.endsWith(".delta");
+        const text = isDelta ? event.delta : event.transcript;
         if (
-          typeof event.item_id !== "string" ||
+          typeof event.item_id !== "string" || !event.item_id.trim() ||
           typeof event.content_index !== "number" ||
-          typeof event.transcript !== "string"
+          !Number.isSafeInteger(event.content_index) || event.content_index < 0 ||
+          typeof text !== "string"
         ) {
           this.events.push(invalidTranscriptionEvent(event.type, providerEventId));
           return;
         }
-        this.events.push({
-          type: "completed",
+        const key = `${event.item_id}:${event.content_index}`;
+        if (this.completed.has(key)) return;
+        const metadata = {
           itemId: event.item_id,
           contentIndex: event.content_index,
-          transcript: event.transcript,
           ...(providerEventId ? { providerEventId } : {})
-        });
+        };
+        if (isDelta) {
+          if (text) this.events.push({ type: "delta", ...metadata, delta: text });
+        } else {
+          this.completed.add(key);
+          this.events.push({ type: "completed", ...metadata, transcript: text });
+        }
         return;
       }
+      case "conversation.item.input_audio_transcription.failed":
       case "error": {
         const code = optionalString(event.error?.code ?? event.error?.type);
         const message =
@@ -413,12 +447,13 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
       return;
     }
 
-    this.transportErrorObserved = true;
     this.events.push({
       type: "error",
       code: "websocket_error",
       message: `OpenAI Realtime STT WebSocket error: ${errorMessage(error)}`
     });
+    this.finish(false);
+    this.closeSocket(1011, "transport error");
   }
 
   private handleSocketClose(code: number, reason: unknown): void {
@@ -433,16 +468,14 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
       return;
     }
 
-    if (!this.closeRequested && !this.transportErrorObserved) {
+    if (this.opened) {
       this.events.push({
         type: "error",
         code: "websocket_closed",
         message: `OpenAI Realtime STT WebSocket closed (${code}): ${webSocketCloseReason(reason)}`
       });
     }
-    this.closed = true;
-    this.removeAbortHandler();
-    this.events.end();
+    this.finish(false);
   }
 
   private assertOpen(): void {
@@ -460,7 +493,12 @@ class OpenAIRealtimeSTTSession implements StreamingSTTSession {
 
   private send(event: object): void {
     this.assertOpen();
-    this.socket.send(JSON.stringify(event));
+    try {
+      this.socket.send(JSON.stringify(event));
+    } catch (error) {
+      this.close(1011, "send failed");
+      throw error;
+    }
   }
 
   private removeAbortHandler(): void {
@@ -491,11 +529,12 @@ class AsyncEventQueue<T> implements AsyncIterable<T> {
     this.values.push(value);
   }
 
-  end(): void {
+  end(discard: boolean): void {
     if (this.ended) {
       return;
     }
     this.ended = true;
+    if (discard) this.values.length = 0;
     for (const waiter of this.waiters.splice(0)) {
       waiter({ value: undefined, done: true });
     }
@@ -534,7 +573,7 @@ function compactObject<T extends Record<string, unknown>>(
 }
 
 function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
-  return values.find((value) => value !== undefined && value.trim().length > 0);
+  return values.find((value) => value !== undefined && value.trim().length > 0)?.trim();
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -566,6 +605,9 @@ function webSocketMessageToText(data: unknown): string {
     );
   }
   if (Array.isArray(data)) {
+    if (data.every((part) => part instanceof Uint8Array)) {
+      return Buffer.concat(data).toString("utf8");
+    }
     return data.map(webSocketMessageToText).join("");
   }
   throw new Error("unsupported WebSocket message type");

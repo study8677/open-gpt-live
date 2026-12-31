@@ -43,6 +43,7 @@ import {
   transitionRequest,
   type RequestLifecycleRegistry
 } from "../lib/request-lifecycle";
+import { createPttSendQueue } from "../lib/ptt-send-queue";
 import { sendRaw, sendTextTurn } from "../lib/send-text-turn";
 import { retryBlockedPlayback, startPlayback } from "../lib/blocked-playback";
 
@@ -81,8 +82,7 @@ interface PushToTalkRecording {
   recorder: MediaRecorder;
   stream: MediaStream;
   mimeType: string;
-  sequence: number;
-  pendingSends: Array<Promise<void>>;
+  sends: ReturnType<typeof createPttSendQueue>;
   cancelled: boolean;
   finalizing: boolean;
 }
@@ -671,9 +671,12 @@ export default function Home() {
     // A released hold may still be waiting for the permission promise to
     // settle. Don't let a new hold reset that attempt's cancellation.
     if (
-      liveStartingRef.current || livePermissionPendingRef.current || liveModeRef.current ||
+      livePermissionPendingRef.current ||
       pttHoldRef.current !== null ||
       pttPermissionPendingRef.current ||
+      liveStartingRef.current ||
+      liveModeRef.current ||
+      activeRequestIdRef.current ||
       pttRecordingRef.current
     ) return;
     pttHoldRef.current = source;
@@ -713,8 +716,9 @@ export default function Home() {
       requestedStream = stream;
       if (
         pttStartCancelledRef.current ||
-        !connected ||
-        socketRef.current !== socket
+        activeRequestIdRef.current ||
+        socketRef.current !== socket ||
+        socket.readyState !== WebSocket.OPEN
       ) {
         stream.getTracks().forEach((track) => track.stop());
         setRecordingStatus(null);
@@ -731,9 +735,8 @@ export default function Home() {
         requestId,
         recorder,
         stream,
-        mimeType: recorder.mimeType || mimeType || "audio/webm",
-        sequence: 0,
-        pendingSends: [],
+        mimeType: recorder.mimeType || mimeType,
+        sends: createPttSendQueue((sequence, chunk) => sendPttChunk(context, sequence, chunk)),
         cancelled: false,
         finalizing: false
       };
@@ -756,14 +759,17 @@ export default function Home() {
           return;
         }
 
-        const sequence = context.sequence++;
-        const sendPromise = sendAudioBlob(context, event.data, sequence);
-        context.pendingSends.push(sendPromise);
+        // A browser-selected format may only be known once recording starts.
+        context.mimeType ||= event.data.type || recorder.mimeType || "audio/webm";
+        context.sends.enqueue(blobToBase64(event.data));
       });
 
+      recorder.addEventListener("error", () => {
+        failAudioSend(requestId, "Could not record audio.");
+      });
       recorder.addEventListener("stop", () => {
         void finalizePushToTalkRecording(context);
-      });
+      }, { once: true });
       recorder.addEventListener(
         "start",
         () => markRequestLatency(requestId, "speechStartedAt"),
@@ -818,58 +824,42 @@ export default function Home() {
     context.recorder.stop();
   }
 
-  async function sendAudioBlob(
+  function sendPttChunk(
     context: PushToTalkRecording,
-    blob: Blob,
-    sequence: number
-  ): Promise<void> {
-    const chunk = await blobToBase64(blob);
+    sequence: number,
+    chunk?: string
+  ): boolean {
     const socket = socketRef.current;
     if (
       context.cancelled ||
       !socket ||
       !canAcceptRequestEvent(requestLifecyclesRef.current, context.requestId)
     ) {
-      return;
+      return false;
     }
 
     if (!sendRaw(socket, {
       type: WS_EVENTS.AUDIO_CHUNK,
       requestId: context.requestId,
       chunk,
-      mimeType: context.mimeType,
+      mimeType: context.mimeType || "audio/webm",
       sequence,
       turnMode: "ptt",
-      isFinal: false
+      isFinal: chunk === undefined
     })) {
       throw new Error("gateway disconnected");
     }
+    return true;
   }
 
   async function finalizePushToTalkRecording(
     context: PushToTalkRecording
   ): Promise<void> {
+    if (context.cancelled || pttRecordingRef.current !== context) return;
+    // All dataavailable events precede stop. Encoding only needs the blobs.
+    cleanupPushToTalkRecording(context);
     try {
-      await Promise.all(context.pendingSends);
-      const socket = socketRef.current;
-      if (
-        context.cancelled ||
-        !socket ||
-        !canAcceptRequestEvent(requestLifecyclesRef.current, context.requestId)
-      ) {
-        return;
-      }
-
-      if (!sendRaw(socket, {
-        type: WS_EVENTS.AUDIO_CHUNK,
-        requestId: context.requestId,
-        mimeType: context.mimeType,
-        sequence: context.sequence,
-        turnMode: "ptt",
-        isFinal: true
-      })) {
-        throw new Error("gateway disconnected");
-      }
+      if (!(await context.sends.finish())) return;
 
       transitionRequest(
         requestLifecyclesRef.current,
@@ -877,13 +867,16 @@ export default function Home() {
         "transcribing"
       );
     } catch {
-      if (!context.cancelled) {
-        setError("Could not send recorded audio.");
-        cancelRequest(context.requestId);
-        setRecordingStatus(null);
-      }
-    } finally {
-      cleanupPushToTalkRecording(context);
+      failAudioSend(context.requestId, "Could not send recorded audio.");
+    }
+  }
+
+  function failAudioSend(requestId: string, message: string): void {
+    if (!canAcceptRequestEvent(requestLifecyclesRef.current, requestId)) return;
+    cancelRequest(requestId, "error");
+    setError(message);
+    if (socketRef.current) {
+      sendRaw(socketRef.current, { type: WS_EVENTS.INTERRUPT, requestId, reason: "recording failed" });
     }
   }
 
@@ -916,13 +909,11 @@ export default function Home() {
     context: PushToTalkRecording,
     updateUi = true
   ): void {
+    if (pttRecordingRef.current !== context) return;
+    pttRecordingRef.current = null;
+    pttHoldRef.current = null;
     context.stream.getTracks().forEach((track) => track.stop());
-    if (pttRecordingRef.current === context) {
-      pttRecordingRef.current = null;
-    }
-    if (updateUi) {
-      setRecording(false);
-    }
+    if (updateUi) setRecording(false);
   }
 
   function stopResponse(): void {
@@ -1213,8 +1204,7 @@ export default function Home() {
     });
 
     if (!sent) {
-      cancelLivePcmTurn(false);
-      setError("Live audio stopped because the gateway disconnected.");
+      failAudioSend(turn.requestId, "Live audio stopped because the gateway disconnected.");
     }
   }
 
@@ -1241,20 +1231,19 @@ export default function Home() {
         sequence: turn.sequence,
         turnMode: "live",
         isFinal: true
+      }) ||
+      !sendRaw(socket, {
+        type: WS_EVENTS.VAD_SPEECH_END,
+        requestId: turn.requestId,
+        endedAt,
+        durationMs: endedAt - turn.startedAt,
+        reason
       })
     ) {
-      cancelRequest(turn.requestId);
-      setError("Could not finalize live audio after the gateway disconnected.");
+      failAudioSend(turn.requestId, "Could not finalize live audio after the gateway disconnected.");
       return;
     }
 
-    sendRaw(socket, {
-      type: WS_EVENTS.VAD_SPEECH_END,
-      requestId: turn.requestId,
-      endedAt,
-      durationMs: endedAt - turn.startedAt,
-      reason
-    });
     transitionRequest(
       requestLifecyclesRef.current,
       turn.requestId,
@@ -1555,6 +1544,9 @@ export default function Home() {
     latencyStatus: Exclude<LatencyRequestStatus, "active" | "completed"> =
       "interrupted"
   ): void {
+    if (canAcceptRequestEvent(requestLifecyclesRef.current, requestId, [
+      "recording", "finalizing", "transcribing"
+    ])) setRecordingStatus(null);
     settleRequest(requestLifecyclesRef.current, requestId, "cancelled");
     removePendingReply(requestId);
     settleRequestLatency(requestId, latencyStatus);
@@ -1915,7 +1907,7 @@ function formatVadLevel(value: number | undefined): string {
 
 function selectAudioMimeType(): string {
   const preferred = ["audio/webm;codecs=opus", "audio/webm"];
-  return preferred.find((mimeType) => MediaRecorder.isTypeSupported(mimeType)) ?? "";
+  return preferred.find((mimeType) => MediaRecorder.isTypeSupported?.(mimeType)) ?? "";
 }
 
 async function blobToBase64(blob: Blob): Promise<string> {

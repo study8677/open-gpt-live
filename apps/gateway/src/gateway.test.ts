@@ -10,10 +10,12 @@ import type {
   TTSProvider
 } from "@open-gpt-live/adapters";
 import {
+  MAX_AUDIO_BYTES,
   WS_EVENTS,
+  parseServerMessage,
   type ServerMessage
 } from "@open-gpt-live/protocol";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   createGatewayServer,
@@ -21,6 +23,10 @@ import {
   type GatewayProviders,
   type GatewayServerOptions
 } from "./gateway.js";
+
+// Test deadlines must still fire when a test freezes gateway timers.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
 
 test("gateway logs request-scoped STT, LLM, and TTS latency from one injected clock", async () => {
   let now = 20;
@@ -234,7 +240,7 @@ test("interrupted and errored latency logs retain completed milestones", async (
     }
   };
   const tts: TTSProvider = {
-    async *synthesize() {
+    synthesize() {
       now = 130;
       throw new Error("measured tts error");
     }
@@ -293,6 +299,7 @@ test("interrupted and errored latency logs retain completed milestones", async (
 
 test("gateway exposes a no-store health endpoint", async () => {
   const server = await createGatewayServer({
+    host: "127.0.0.1",
     port: 0,
     providers: defaultProviders(),
     healthDetails: { version: "test", realtimeStt: false }
@@ -311,6 +318,19 @@ test("gateway exposes a no-store health endpoint", async () => {
   } finally {
     await server.close();
   }
+});
+
+test("client deadlines still report received messages while gateway timers are frozen", async () => {
+  await withGateway(defaultProviders(), {}, async (client) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await assert.rejects(client.waitFor(() => false, 0), /Timed out.*Received: .*session.start/);
+      await barrier(client);
+      assert.equal(vi.getTimerCount(), 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 test("gateway returns deterministic errors for malformed client messages", async () => {
@@ -337,8 +357,67 @@ test("gateway returns deterministic errors for malformed client messages", async
   });
 });
 
+test("oversized text returns a protocol-valid error scoped to the rejected request", async () => {
+  await withGateway(defaultProviders(), {}, async (client) => {
+    const requestId = "r".repeat(256);
+    client.send({ type: "user.text", requestId, text: "x".repeat(65_537) });
+    const error = await client.waitFor((message) => message.type === "error");
+    assert.ok(error.type === "error");
+    assert.equal(error.requestId, requestId);
+    assert.match(error.message, /65536/);
+    assert.equal(parseServerMessage(error).success, true);
+    client.send({ type: "user.text", requestId: "retry", text: "ok" });
+    await client.waitFor(isDone("retry", "stop"));
+  });
+});
+
+test("invalid and duplicate text cannot cancel an active LLM or audio turn or echo invalid IDs", async () => {
+  const llm: LLMProvider = {
+    async *streamText(_messages, options) {
+      yield { delta: "started" };
+      await waitForAbort(options?.signal);
+    }
+  };
+  await withGateway(defaultProviders({ llm }), {}, async (client) => {
+    client.send({ type: "user.text", requestId: "active", text: "hi" });
+    await client.waitFor((message) => message.type === "llm.delta");
+    client.send({ type: "user.text", requestId: "active", text: "duplicate" });
+    for (const requestId of ["active", "  ", "x".repeat(257), 42]) {
+      client.send({ type: "user.text", requestId, text: "" });
+    }
+    await barrier(client);
+    assert.deepEqual(typesFor(client.messages, "active"), ["llm.delta"]);
+    client.send({ type: "interrupt", requestId: "active" });
+    await client.waitFor(isDone("active", "interrupted"));
+    client.send(audioChunk("audio", [1], 0, false, "ptt"));
+    client.send({ type: "user.text", requestId: "audio", text: "duplicate" });
+    client.send({ type: "user.text", requestId: "audio", text: "" });
+    await barrier(client, "checked-audio");
+    assert.deepEqual(typesFor(client.messages, "audio"), []);
+    const errors = client.messages.filter((message) => message.type === "error");
+    assert.equal(errors.length, 5);
+    for (const error of errors) assert.ok(!("requestId" in error));
+  });
+});
+
+test("whitespace-only provider errors remain valid request-scoped server events", async () => {
+  const llm: LLMProvider = {
+    streamText() { throw new Error("  \n\t  "); }
+  };
+  await withGateway(defaultProviders({ llm }), {}, async (client) => {
+    client.send({ type: "user.text", requestId: "blank", text: "hi" });
+    const error = await client.waitFor((message) => message.type === "error");
+    assert.deepEqual(parseServerMessage(error), {
+      success: true,
+      data: { type: "error", requestId: "blank", message: "Unknown gateway error" }
+    });
+    await client.waitFor(isDone("blank", "error"));
+  });
+});
+
 test("a malformed WebSocket frame cannot terminate the gateway process", async () => {
   const server = await createGatewayServer({
+    host: "127.0.0.1",
     port: 0,
     providers: defaultProviders()
   });
@@ -760,7 +839,7 @@ test("a cancelled live turn never reaches STT or LLM and releases its request id
       endedAt: 10,
       reason: "cancelled"
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await barrier(client);
     assert.equal(sttCalls, 0);
     assert.equal(llmCalls, 0);
 
@@ -821,37 +900,45 @@ test("interrupt after realtime commit does not trigger batch STT fallback", asyn
     }),
     { streamingSttFinalTimeoutMs: 30 },
     async (client) => {
-      client.send({
-        type: WS_EVENTS.VAD_SPEECH_START,
-        requestId: "cancel-after-commit",
-        turnMode: "live",
-        startedAt: 1
-      });
-      client.send(
-        audioChunk(
-          "cancel-after-commit",
-          [1, 0],
-          0,
-          false,
-          "live",
-          "audio/pcm;rate=24000"
-        )
-      );
-      client.send({
-        type: WS_EVENTS.VAD_SPEECH_END,
-        requestId: "cancel-after-commit",
-        endedAt: 10,
-        reason: "silence"
-      });
-      await waitUntil(() => session.commits === 1);
-      client.send({
-        type: WS_EVENTS.INTERRUPT,
-        requestId: "cancel-after-commit",
-        reason: "user cancelled"
-      });
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      assert.equal(batchCalls, 0);
-      assert.equal(llmCalls, 0);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        client.send({
+          type: WS_EVENTS.VAD_SPEECH_START,
+          requestId: "cancel-after-commit",
+          turnMode: "live",
+          startedAt: 1
+        });
+        client.send(
+          audioChunk(
+            "cancel-after-commit",
+            [1, 0],
+            0,
+            false,
+            "live",
+            "audio/pcm;rate=24000"
+          )
+        );
+        client.send({
+          type: WS_EVENTS.VAD_SPEECH_END,
+          requestId: "cancel-after-commit",
+          endedAt: 10,
+          reason: "silence"
+        });
+        await barrier(client, "committed");
+        assert.equal(session.commits, 1);
+        client.send({
+          type: WS_EVENTS.INTERRUPT,
+          requestId: "cancel-after-commit",
+          reason: "user cancelled"
+        });
+        await barrier(client, "cancelled");
+        assert.equal(vi.getTimerCount(), 0);
+        await vi.advanceTimersByTimeAsync(60);
+        assert.equal(batchCalls, 0);
+        assert.equal(llmCalls, 0);
+      } finally {
+        vi.useRealTimers();
+      }
     }
   );
 });
@@ -1331,6 +1418,7 @@ test("WebSocket close aborts unfinished LLM and STT provider calls", async () =>
   };
 
   const server = await createGatewayServer({
+    host: "127.0.0.1",
     port: 0,
     providers: defaultProviders({ llm, stt })
   });
@@ -1397,6 +1485,7 @@ async function withGateway(
 ): Promise<void> {
   const server = await createGatewayServer({
     ...options,
+    host: "127.0.0.1",
     port: 0,
     providers
   });
@@ -1450,7 +1539,7 @@ class TestClient {
     if (existing) return existing;
 
     return await new Promise<ServerMessage>((resolve, reject) => {
-      const timeout = setTimeout(() => {
+      const timeout = realSetTimeout(() => {
         this.listeners.delete(check);
         reject(
           new Error(
@@ -1461,7 +1550,7 @@ class TestClient {
       const check = (): void => {
         const message = this.messages.find(predicate);
         if (!message) return;
-        clearTimeout(timeout);
+        realClearTimeout(timeout);
         this.listeners.delete(check);
         resolve(message);
       };
@@ -1689,3 +1778,645 @@ async function waitUntil(
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+// Echo a session message to observe all preceding frames without sleeping.
+async function barrier(client: TestClient, sessionId = "barrier"): Promise<void> {
+  client.send({ type: "session.start", sessionId });
+  await client.waitFor((message) => message.type === "session.start" && message.sessionId === sessionId);
+}
+
+function liveStart(client: TestClient, requestId = "live"): void {
+  client.send({ type: "vad.speech_start", requestId, turnMode: "live", startedAt: 0.5 });
+}
+
+function liveEnd(client: TestClient, requestId = "live"): void {
+  client.send({ type: "vad.speech_end", requestId, reason: "silence", endedAt: 10.5 });
+}
+
+function pcm(sequence = 0, requestId = "live") {
+  return audioChunk(requestId, [sequence, 0], sequence, false, "live", "audio/pcm;rate=24000");
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((accept) => { resolve = accept; });
+  return { promise, resolve };
+}
+
+test("bad audio cannot reach STT, revive a turn or contaminate a retry", async () => {
+  const inputs: number[][] = [];
+  const stt: STTProvider = {
+    async transcribe({ data }) {
+      inputs.push([...data]);
+      return { text: "ok" };
+    }
+  };
+  await withGateway(defaultProviders({ stt }), { maxAudioTurnBytes: 3 }, async (client) => {
+    for (const [index, bad] of [
+      { sequence: -1 }, { sequence: 0 }, { sequence: 2 }, { chunk: "YW!!" },
+      { chunk: "" }, { turnMode: "live" }, { mimeType: "audio/wav" }, { chunk: "AQID" }
+    ].entries()) {
+      const id = "bad-" + index;
+      client.send(audioChunk(id, [1], 0, false, "ptt"));
+      client.send({ ...audioChunk(id, [2], 1, false, "ptt"), ...bad });
+      await client.waitFor(isDone(id, "error"));
+      client.send(audioChunk(id, [3], 2, true, "ptt"));
+    }
+    client.send(audioChunk("empty", [], 0, true, "ptt"));
+    await client.waitFor(isDone("empty", "error"));
+    client.send(audioChunk("no-start", [1], 0, false, "live"));
+    liveEnd(client, "no-start");
+    client.send(audioChunk("good", [3, 2, 1], 0, true, "ptt"));
+    await client.waitFor(isDone("good", "stop"));
+    assert.deepEqual(inputs, [[3, 2, 1]]);
+  });
+});
+
+test("a new request supersedes pending STT even if the provider ignores abort", async () => {
+  const transcript = deferred<{ text: string }>();
+  const signals: AbortSignal[] = [];
+  const providers = defaultProviders({
+    stt: {
+      transcribe(_input, options) {
+        signals.push(options!.signal!);
+        return transcript.promise;
+      }
+    }
+  });
+  await withGateway(providers, {}, async (client) => {
+    client.send(audioChunk("first", [1], 0, true, "ptt"));
+    client.send(audioChunk("first", [2], 1, true, "ptt"));
+    client.send(audioChunk("second", [3], 0, true, "ptt"));
+    client.send({ type: "user.text", requestId: "typed", text: "new" });
+    await client.waitFor(isDone("typed", "stop"));
+    assert.deepEqual(signals.map((signal) => signal.aborted), [true, true]);
+    transcript.resolve({ text: "late" });
+    await barrier(client);
+    assert.equal(client.messages.some((m) => m.type === "transcript.final"), false);
+    for (const id of ["first", "second"]) {
+      assert.equal(client.messages.filter(isDone(id, "interrupted")).length, 1);
+    }
+  });
+});
+
+test("invalid first audio is scoped, but late frames cannot cancel accepted audio or its reply", async () => {
+  const transcript = deferred<{ text: string }>();
+  const transcribe = vi.fn(() => transcript.promise);
+  const llm: LLMProvider = {
+    async *streamText(_messages, options) {
+      yield { delta: "started" };
+      await waitForAbort(options?.signal);
+    }
+  };
+  await withGateway(defaultProviders({ llm, stt: { transcribe } }), {}, async (client) => {
+    client.send({ ...audioChunk("bad", [1], 0, true, "ptt"), chunk: "!" });
+    const error = await client.waitFor((m) => m.type === "error");
+    assert.ok(error.type === "error" && error.requestId === "bad");
+    liveStart(client);
+    client.send({ ...pcm(), isFinal: true });
+    client.send({ ...pcm(1), chunk: "!" });
+    liveEnd(client);
+    client.send(pcm(1));
+    await barrier(client);
+    assert.equal(transcribe.mock.calls.length, 1);
+    transcript.resolve({ text: "accepted" });
+    await client.waitFor((m) => m.type === "llm.delta");
+    client.send(pcm());
+    await barrier(client, "reply");
+    assert.deepEqual(typesFor(client.messages, "live"), ["transcript.final", "llm.delta"]);
+    client.send({ type: "interrupt" });
+    await client.waitFor(isDone("live", "interrupted"));
+  });
+});
+
+test("interrupt without an ID cancels audio, stale interrupts and chunks leave the new turn intact", async () => {
+  const inputs: number[][] = [];
+  const stt: STTProvider = {
+    async transcribe({ data }) {
+      inputs.push([...data]);
+      return { text: "ok" };
+    }
+  };
+  await withGateway(defaultProviders({ stt }), {}, async (client) => {
+    client.send(audioChunk("old", [1], 0, false, "ptt"));
+    client.send({ type: "interrupt" });
+    client.send(audioChunk("old", [2], 1, true, "ptt"));
+    client.send(audioChunk("now", [3], 0, false, "ptt"));
+    client.send({ type: "interrupt", requestId: "old" });
+    client.send(audioChunk("old", [9], 2, true, "ptt"));
+    client.send(audioChunk("now", [4], 1, true, "ptt"));
+    await client.waitFor(isDone("now", "stop"));
+    assert.deepEqual(inputs, [[3, 4]]);
+  });
+});
+
+test("a late realtime session logs a failed close after cancellation", async () => {
+  const ready = deferred<StreamingSTTSession>();
+  const session = new HangingStreamingSTTSession();
+  const error = new Error("close failed");
+  const close = vi.spyOn(session, "close").mockImplementation(() => { throw error; });
+  const warn = vi.fn();
+  const logger = { info: vi.fn(), warn, error: vi.fn() };
+  const providers = defaultProviders({ streamingStt: { createSession: () => ready.promise } });
+  await withGateway(providers, { logger }, async (client) => {
+    liveStart(client);
+    client.send({ type: "interrupt", requestId: "live" });
+    await barrier(client);
+    ready.resolve(session);
+    await barrier(client, "late-close");
+    assert.deepEqual(close.mock.calls, [[1000, "turn no longer active"]]);
+    assert.deepEqual(warn.mock.calls, [["stt.close_failed", { error }]]);
+    assert.ok(!client.messages.some((message) => message.type === "error"));
+  });
+});
+
+test("a delayed realtime connection replays frames in order and commits just once", async () => {
+  const ready = deferred<StreamingSTTSession>();
+  const session = new MockStreamingSTTSession("partial", "done");
+  const close = vi.spyOn(session, "close");
+  const providers = defaultProviders({ streamingStt: { createSession: () => ready.promise } });
+  await withGateway(providers, {}, async (client) => {
+    liveStart(client);
+    client.send(pcm());
+    client.send(pcm(1));
+    liveEnd(client);
+    liveEnd(client);
+    client.send(pcm(2));
+    await barrier(client);
+    ready.resolve(session);
+    await client.waitFor(isDone("live", "stop"));
+    assert.deepEqual(session.appended, [[0, 0], [1, 0]]);
+    assert.equal(session.commits, 1);
+    assert.equal(close.mock.calls.length, 1);
+    assert.equal(client.messages.filter((m) => m.type === "transcript.final").length, 1);
+  });
+});
+
+test.each(["connecting", "committed"])("realtime deadline while %s aborts and falls back once", async (phase) => {
+  const ready = deferred<StreamingSTTSession>();
+  const session = new HangingStreamingSTTSession();
+  const close = vi.spyOn(session, "close");
+  let signal: AbortSignal | undefined;
+  const batch = vi.fn(async () => ({ text: "recovered" }));
+  const providers = defaultProviders({
+    streamingStt: {
+      async createSession(options) {
+        signal = options?.signal;
+        return phase === "connecting" ? ready.promise : session;
+      }
+    },
+    stt: { transcribe: batch }
+  });
+  await withGateway(providers, { streamingSttFinalTimeoutMs: 500 }, async (client) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      liveStart(client);
+      client.send(pcm());
+      liveEnd(client);
+      await barrier(client);
+      assert.equal(session.commits, phase === "connecting" ? 0 : 1);
+      await vi.advanceTimersByTimeAsync(500);
+      await client.waitFor(isDone("live", "stop"));
+      assert.equal(signal?.aborted, true);
+      ready.resolve(session);
+      await barrier(client, "late-connect");
+      assert.equal(close.mock.calls.length, 1);
+      assert.equal(batch.mock.calls.length, 1);
+      assert.equal(vi.getTimerCount(), 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+test.each([
+  ["append", "append"], ["commit", "commit"], ["end", "stream"],
+  ["error", "stream"], ["throw", "stream"], ["sync-create", "connect"],
+  ["late-append", "append"], ["late-commit", "commit"]
+])(
+  "realtime failure during %s releases the session and uses one batch fallback", async (phase, reason) => {
+    const session = new HangingStreamingSTTSession();
+    const ready = deferred<StreamingSTTSession>();
+    const delayed = phase.startsWith("late-");
+    if (!delayed) ready.resolve(session);
+    const warn = vi.fn();
+    const fail = () => { throw new Error("private provider detail"); };
+    if (phase.endsWith("append")) session.appendAudio = fail;
+    if (phase.endsWith("commit")) session.commit = fail;
+    if (["end", "error", "throw"].includes(phase)) {
+      session[Symbol.asyncIterator] = async function* () {
+        if (phase === "throw") fail();
+        if (phase === "error") yield { type: "error", message: "private transcript" } as const;
+      };
+    }
+    const close = vi.spyOn(session, "close");
+    const batch = vi.fn(async () => ({ text: "recovered" }));
+    await withGateway(defaultProviders({
+      streamingStt: { createSession: phase === "sync-create" ? fail : () => ready.promise },
+      stt: { transcribe: batch }
+    }), {
+      createId: () => "session", logger: { info: vi.fn(), warn, error: vi.fn() }
+    }, async (client) => {
+      liveStart(client);
+      client.send(pcm());
+      liveEnd(client);
+      if (delayed) {
+        await barrier(client, "delayed");
+        ready.resolve(session);
+      }
+      await client.waitFor(isDone("live", "stop"));
+      assert.equal(batch.mock.calls.length, 1);
+      assert.equal(close.mock.calls.length, phase === "sync-create" ? 0 : 1);
+      assert.deepEqual(warn.mock.calls, [["stt.realtime_fallback", {
+        sessionId: delayed ? "delayed" : "session", requestId: "live", reason
+      }]]);
+    });
+  }
+);
+
+test.each(["connecting", "recording", "committed"])(
+  "disconnect while realtime STT is %s closes even an abort-ignoring session", async (phase) => {
+    const ready = deferred<StreamingSTTSession>();
+    const session = new HangingStreamingSTTSession();
+    const close = vi.spyOn(session, "close");
+    const batch = vi.fn(async () => ({ text: "unexpected" }));
+    let signal: AbortSignal | undefined;
+    await withGateway(defaultProviders({
+      streamingStt: {
+        async createSession(options) {
+          signal = options?.signal;
+          return phase === "connecting" ? ready.promise : session;
+        }
+      },
+      stt: { transcribe: batch }
+    }), {}, async (client) => {
+      liveStart(client);
+      client.send(pcm());
+      if (phase !== "recording") liveEnd(client);
+      await barrier(client);
+      await client.close();
+      await waitUntil(() => Boolean(signal?.aborted));
+      ready.resolve(session);
+      await waitUntil(() => close.mock.calls.length > 0);
+      assert.equal(close.mock.calls.length, 1);
+      assert.equal(session.commits, phase === "committed" ? 1 : 0);
+      assert.equal(batch.mock.calls.length, 0);
+    });
+  }
+);
+
+test("final STT aborts in-flight batch partial and drops its late result", async () => {
+  let now = 0;
+  const late = deferred<{ text: string }>();
+  const signals: AbortSignal[] = [];
+  const stt: STTProvider = {
+    async transcribe(_input, options) {
+      signals.push(options!.signal!);
+      return signals.length === 1 ? late.promise : { text: "final" };
+    }
+  };
+  await withGateway(defaultProviders({ stt }), { now: () => now }, async (client) => {
+    liveStart(client);
+    await barrier(client);
+    now = 3000;
+    client.send(pcm());
+    liveEnd(client);
+    await client.waitFor(isDone("live", "stop"));
+    assert.equal(signals[0].aborted, true);
+    late.resolve({ text: "late" });
+    await barrier(client, "late");
+    assert.equal(client.messages.some((m) => m.type === "transcript.partial"), false);
+  });
+});
+
+test.each(["disconnect", "llm-error", "interrupt"])(
+  "%s aborts in-flight TTS and suppresses late audio and duplicate finishes", async (mode) => {
+    const started = deferred<void>();
+    const aborted = deferred<void>();
+    const entries: Array<{ event: string; fields: Record<string, unknown> }> = [];
+    const providers = defaultProviders({
+      llm: {
+        async *streamText(_messages, options) {
+          yield { delta: "Hello." };
+          await started.promise;
+          if (mode === "llm-error") throw new Error("Bearer private");
+          await waitForAbort(options?.signal);
+          throw new Error("late LLM error");
+        }
+      },
+      tts: {
+        async *synthesize(_input, options) {
+          started.resolve();
+          await waitForAbort(options?.signal);
+          aborted.resolve();
+          yield audioOutput([1]);
+        }
+      }
+    });
+    await withGateway(providers, {
+      ttsSegmentMinLength: 1, logger: captureLogger(entries)
+    }, async (client) => {
+      client.send({ type: "user.text", requestId: "run", text: "hi" });
+      await started.promise;
+      if (mode === "disconnect") await client.close();
+      else {
+        if (mode === "interrupt") client.send({ type: "interrupt" });
+        await client.waitFor((m) => m.type === "tts.end" && m.reason === (mode === "interrupt" ? "interrupted" : "error"));
+        await barrier(client);
+      }
+      await aborted.promise;
+      assert.equal(client.messages.some((m) => m.type === "tts.chunk"), false);
+      assert.doesNotMatch(JSON.stringify(client.messages), /private/);
+      assert.equal(entries.filter(({ event }) => event === "request.finished").length, 1);
+    });
+  }
+);
+
+test("history retains bounded complete pairs, excludes failed and empty turns, and preserves snapshots", async () => {
+  const calls: LLMMessage[][] = [];
+  const llm: LLMProvider = {
+    async *streamText(messages, options) {
+      calls.push(messages);
+      const input = messages.at(-1)?.content;
+      if (input === "fail") throw new Error("failed");
+      if (input === "empty") return;
+      if (input === "cancel") {
+        yield { delta: "partial" };
+        await waitForAbort(options?.signal);
+        return;
+      }
+      yield { delta: "answer" };
+    }
+  };
+  await withGateway(defaultProviders({ llm }), {}, async (client) => {
+    for (const text of ["fail", "empty", "cancel", ...Array.from({ length: 34 }, (_, i) => String(i))]) {
+      client.send({ type: "user.text", requestId: text, text });
+      if (text === "cancel") {
+        await client.waitFor((m) => m.type === "llm.delta");
+        client.send({ type: "interrupt" });
+      }
+      await client.waitFor((m) => m.type === "llm.done" && m.requestId === text);
+    }
+    assert.deepEqual(calls[3].map((m) => m.role), ["system", "user"]);
+    const last = calls.at(-1)!;
+    assert.equal(last.length, 66);
+    assert.equal(last[0].role, "system");
+    assert.equal(last[1].content, "1");
+    assert.equal(last.at(-1)?.content, "33");
+  });
+});
+
+test("health, origin allowlist, bind failure and concurrent shutdown with active clients", async () => {
+  const options = {
+    host: "127.0.0.1", providers: defaultProviders(),
+    allowedOrigins: ["https://allowed.test"], healthDetails: { connections: -1, status: "wrong" }
+  };
+  const server = await createGatewayServer(options);
+  const url = `127.0.0.1:${server.port}`;
+  const allowed = new WebSocket(`ws://${url}`, { origin: options.allowedOrigins[0] });
+  try {
+    await once(allowed, "open");
+    const rejected = new WebSocket(`ws://${url}`, { origin: "https://other.test" });
+    await assert.rejects(once(rejected, "open"), /403/);
+    await TestClient.connect(server.port);
+    const response = await fetch(`http://${url}/health`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as Record<string, unknown>;
+    assert.equal(body.connections, 2);
+    assert.equal(body.status, "ok");
+    assert.equal((await fetch(`http://${url}/missing`)).status, 404);
+    assert.equal((await fetch(`http://${url}/healthz`, { method: "POST" })).status, 404);
+    await assert.rejects(createGatewayServer({ ...options, port: server.port }), /EADDRINUSE/);
+  } finally {
+    await Promise.all([server.close(), server.close()]);
+    await server.close();
+  }
+  assert.equal(server.webSocketServer.clients.size, 0);
+  assert.equal(server.httpServer.listening, false);
+});
+
+test("rejects invalid timeouts, limits and TTS metadata before binding", async () => {
+  for (const options of [
+    { maxAudioTurnBytes: 0 }, { streamingSttFinalTimeoutMs: Infinity },
+    { streamingSttFinalTimeoutMs: 2 ** 31 }, { ttsSegmentMinLength: 1.5 },
+    { ttsSegmentMaxLength: NaN }, { maxAudioTurnBytes: 30 * 1024 * 1024 },
+    { ttsFormat: " " }, { ttsVoice: "" },
+    { ttsFormat: "x".repeat(257) }, { ttsVoice: "x".repeat(257) }
+  ]) {
+    await assert.rejects(createGatewayServer({ providers: defaultProviders(), ...options }), /must|limit/);
+  }
+});
+
+test("replayed sequence zero cannot restart completed or superseded audio turns", async () => {
+  const transcribe = vi.fn(async () => ({ text: "ok" }));
+  await withGateway(defaultProviders({ stt: { transcribe } }), {}, async (client) => {
+    const first = audioChunk("done", [7], 0, true, "ptt");
+    client.send(first);
+    await client.waitFor(isDone("done", "stop"));
+    client.send(first);
+    client.send(audioChunk("old", [1], 0, false, "ptt"));
+    client.send(audioChunk("new", [1], 0, false, "ptt"));
+    client.send(audioChunk("old", [2], 0, true, "ptt"));
+    client.send(audioChunk("new", [2], 1, true, "ptt"));
+    await client.waitFor(isDone("new", "stop"));
+    assert.equal(transcribe.mock.calls.length, 2);
+  });
+});
+
+test("a stalled LLM remains interruptible after empty TTS output and drops late text", async () => {
+  const release = deferred<void>();
+  let signal: AbortSignal | undefined;
+  await withGateway(defaultProviders({
+    llm: {
+      async *streamText(_messages, options) {
+        signal = options?.signal;
+        yield { delta: "Ready." };
+        await release.promise;
+        yield { delta: "too late" };
+      }
+    },
+    tts: { async *synthesize() { yield audioOutput([]); } }
+  }), { ttsSegmentMinLength: 1 }, async (client) => {
+    client.enableSpeechOnlyErrors();
+    try {
+      client.send({ type: "user.text", requestId: "r", text: "hello" });
+      await client.waitFor((m) => m.type === "tts.end" && m.reason === "error");
+      assert.equal(signal?.aborted, false);
+      client.send({ type: "interrupt", requestId: "r" });
+      await client.waitFor(isDone("r", "interrupted"));
+      assert.equal(signal?.aborted, true);
+    } finally {
+      release.resolve();
+    }
+    await barrier(client);
+    assert.deepEqual(typesFor(client.messages, "r"), [
+      WS_EVENTS.LLM_DELTA, WS_EVENTS.TTS_START, WS_EVENTS.TTS_END, WS_EVENTS.LLM_DONE
+    ]);
+  });
+});
+
+test("invalid TTS metadata ends playback without leaving a missing chunk sequence", async () => {
+  const tts: TTSProvider = {
+    async *synthesize() { yield { ...audioOutput([1]), mimeType: " ".repeat(257) }; }
+  };
+  await withGateway(defaultProviders({ tts }), {}, async (client) => {
+    client.send({ type: "user.text", requestId: "tts", text: "hi" });
+    const end = await client.waitFor((m) => m.type === "tts.end");
+    assert.ok(end.type === "tts.end" && end.reason === "error");
+    assert.ok(client.messages.every((m) => m.type !== "tts.chunk" && parseServerMessage(m).success));
+  });
+});
+
+test("batch PCM accepts trailing whitespace and writes the specified sample rate to WAV", async () => {
+  const rates: number[] = [];
+  const stt: STTProvider = {
+    async transcribe({ data }) {
+      rates.push(Buffer.from(data).readUInt32LE(24));
+      return { text: "ok" };
+    }
+  };
+  await withGateway(defaultProviders({ stt }), {}, async (client) => {
+    for (const mimeType of ["audio/pcm; rate=16000 ; channels=1", "audio/pcm;rate=32000 "]) {
+      client.send(audioChunk(mimeType, [0, 0], 0, true, "ptt", mimeType));
+      await client.waitFor(isDone(mimeType, "stop"));
+    }
+    assert.deepEqual(rates, [16000, 32000]);
+  });
+});
+
+test("PCM rate errors and odd bytes reject before batch STT", async () => {
+  const transcribe = vi.fn(async () => ({ text: "unexpected" }));
+  await withGateway(defaultProviders({ stt: { transcribe } }), {}, async (client) => {
+    for (const rate of ["24000.5", "0", "abc", "4294967296", "24000"]) {
+      client.send(audioChunk(rate, rate === "24000" ? [0] : [0, 0], 0, true, "ptt", "audio/pcm;rate=" + rate));
+      await client.waitFor(isDone(rate, "error"));
+    }
+    assert.equal(transcribe.mock.calls.length, 0);
+  });
+});
+
+// Simulate the full wire buffer without allocating a 25 MiB audio fixture.
+const maxBufferedBytes = 4 * Math.ceil(MAX_AUDIO_BYTES / 3) + 4096;
+
+test.each(["transcript", "text", "ptt", "live", "tts"])(
+  "a failed write before %s provider work prevents starting that work", async (stage) => {
+    const streamText = vi.fn(async function* () { yield { delta: "ok" }; });
+    const transcribe = vi.fn(async () => ({ text: "accepted" }));
+    const createSession = vi.fn(async () => new HangingStreamingSTTSession());
+    const synthesize = vi.fn(async function* () { yield audioOutput([1]); });
+    const server = await createGatewayServer({
+      host: "127.0.0.1",
+      providers: {
+        llm: { streamText }, stt: { transcribe },
+        streamingStt: { createSession }, tts: { synthesize }
+      }
+    });
+    try {
+      const client = await TestClient.connect(server.port);
+      const socket = [...server.webSocketServer.clients][0];
+      if (stage !== "transcript" && stage !== "tts") {
+        client.send(audioChunk("prior", [1], 0, false, "ptt"));
+        await barrier(client);
+      }
+      const closed = once(socket, "close");
+      const send = socket.send.bind(socket);
+      socket.send = (data) => {
+        if (stage !== "tts" || JSON.parse(String(data)).type === "tts.start") {
+          throw new Error("write failed");
+        }
+        send(data);
+      };
+      if (stage === "live") liveStart(client);
+      else if (stage === "text" || stage === "tts") {
+        client.send({ type: "user.text", requestId: "next", text: "hi" });
+      } else client.send(audioChunk("next", [2], 0, true, "ptt"));
+      await closed;
+      assert.equal(transcribe.mock.calls.length, stage === "transcript" ? 1 : 0);
+      assert.equal(streamText.mock.calls.length, stage === "tts" ? 1 : 0);
+      assert.equal(createSession.mock.calls.length, 0);
+      assert.equal(synthesize.mock.calls.length, 0);
+    } finally {
+      await server.close();
+    }
+  }
+);
+
+test("a buffered maximum-size base64 frame leaves the socket open for tts.end", async () => {
+  const tts: TTSProvider = {
+    async *synthesize() { yield audioOutput([1, 2]); }
+  };
+  const server = await createGatewayServer({ host: "127.0.0.1", providers: defaultProviders({ tts }) });
+  try {
+    const client = await TestClient.connect(server.port);
+    const socket = [...server.webSocketServer.clients][0];
+    Object.defineProperty(socket, "bufferedAmount", { value: maxBufferedBytes });
+    client.send({ type: "user.text", requestId: "r", text: "hi" });
+    await client.waitFor((m) => m.type === "tts.end" && m.reason === "stop");
+    assert.deepEqual(typesFor(client.messages, "r").slice(-2), ["tts.chunk", "tts.end"]);
+    await client.close();
+  } finally {
+    await server.close();
+  }
+});
+
+test("outbound backpressure closes the connection and aborts the active request", async () => {
+  let signal: AbortSignal | undefined;
+  const server = await createGatewayServer({
+    host: "127.0.0.1",
+    providers: defaultProviders({
+      llm: {
+        async *streamText(_messages, options) {
+          signal = options?.signal;
+          yield { delta: "first" };
+        }
+      }
+    })
+  });
+  try {
+    const client = await TestClient.connect(server.port);
+    const socket = [...server.webSocketServer.clients][0];
+    Object.defineProperty(socket, "bufferedAmount", { value: maxBufferedBytes + 1 });
+    const closed = once(socket, "close");
+    client.send({ type: "user.text", requestId: "r", text: "hi" });
+    await closed;
+    assert.equal(signal?.aborted, true);
+    assert.equal(server.webSocketServer.clients.size, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test("history evicts whole pairs at the character budget", async () => {
+  const calls: LLMMessage[][] = [];
+  await withGateway(defaultProviders({
+    llm: {
+      async *streamText(messages) {
+        calls.push(messages);
+        yield { delta: "reply" };
+      }
+    }
+  }), {}, async (client) => {
+    for (const requestId of ["a", "b", "c"]) {
+      client.send({ type: "user.text", requestId, text: requestId.repeat(65536) });
+      await client.waitFor(isDone(requestId, "stop"));
+    }
+    assert.deepEqual(calls[2].map((m) => m.role), ["system", "user", "assistant", "user"]);
+    assert.equal(calls[2][1].content[0], "b");
+  });
+});
+
+test("a failed close cannot strand a live turn or start a second fallback", async () => {
+  const session = new MockStreamingSTTSession("", "complete");
+  session.close = () => { throw new Error("socket already closed"); };
+  const transcribe = vi.fn(async () => ({ text: "unexpected" }));
+  await withGateway(defaultProviders({
+    streamingStt: { createSession: async () => session },
+    stt: { transcribe }
+  }), {}, async (client) => {
+    liveStart(client);
+    client.send(pcm());
+    liveEnd(client);
+    await client.waitFor(isDone("live", "stop"));
+    assert.equal(transcribe.mock.calls.length, 0);
+  });
+});

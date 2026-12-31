@@ -76,7 +76,10 @@ export interface OpenAITTSProviderConfig {
   format?: string;
 }
 
+const MAX_PROVIDER_TEXT_LENGTH = 4 * 1024 * 1024;
+
 interface OpenAIChatCompletionChunk {
+  error?: unknown;
   choices?: Array<{
     delta?: {
       content?: string;
@@ -103,6 +106,7 @@ export class OpenAILLMProvider implements LLMProvider {
     messages: LLMMessage[],
     options: ProviderCallOptions = {}
   ): AsyncIterable<LLMStreamChunk> {
+    options.signal?.throwIfAborted();
     if (!this.apiKey && isOpenAIHostedUrl(this.baseUrl)) {
       throw new Error("OPENAI_API_KEY is required");
     }
@@ -121,51 +125,42 @@ export class OpenAILLMProvider implements LLMProvider {
       signal: options.signal
     });
 
-    if (!response.ok) {
-      const body = await response.text();
-      throw new Error(`OpenAI-compatible API error ${response.status}: ${body}`);
-    }
-
-    if (!response.body) {
-      throw new Error("OpenAI-compatible API returned no response body");
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split("\n\n");
-        buffer = events.pop() ?? "";
-
-        for (const event of events) {
-          for (const data of readSseDataLines(event)) {
-            if (data === "[DONE]") {
-              return;
-            }
-
-            const parsed = JSON.parse(data) as OpenAIChatCompletionChunk;
-            const delta = parsed.choices?.[0]?.delta?.content;
-            if (delta) {
-              yield { delta };
-            }
-          }
-        }
+    const body = responseBody(response, "OpenAI-compatible API");
+    let receivedText = false;
+    for await (const event of sseEvents(body, options.signal)) {
+      if (options.signal?.aborted) return;
+      if (event === "[DONE]") break;
+      let parsed: OpenAIChatCompletionChunk;
+      try {
+        parsed = JSON.parse(event);
+      } catch {
+        throw new Error("OpenAI-compatible API returned invalid SSE JSON");
       }
-    } catch (error) {
-      if (options.signal?.aborted) {
-        return;
+      if (
+        !parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.error != null ||
+        (parsed.choices !== undefined && !Array.isArray(parsed.choices))
+      ) {
+        throw new Error("OpenAI-compatible API returned an invalid stream event");
       }
-      throw error;
-    } finally {
-      await reader.cancel().catch(() => undefined);
+      // Usage-only events can omit choices or supply an empty array.
+      if (!parsed.choices?.length) continue;
+      const choice = parsed.choices[0];
+      if (
+        !choice || typeof choice !== "object" || Array.isArray(choice) ||
+        (choice.delta != null && (typeof choice.delta !== "object" || Array.isArray(choice.delta)))
+      ) {
+        throw new Error("OpenAI-compatible API returned an invalid stream event");
+      }
+      const delta = choice.delta?.content;
+      if (delta == null || delta === "") continue;
+      if (typeof delta !== "string") {
+        throw new Error("OpenAI-compatible API returned an invalid text delta");
+      }
+      receivedText = true;
+      yield { delta };
+    }
+    if (!receivedText && !options.signal?.aborted) {
+      throw new Error("OpenAI-compatible API returned no text");
     }
   }
 }
@@ -196,10 +191,14 @@ export class OpenAIWhisperProvider implements STTProvider {
     input: STTAudioInput,
     options: ProviderCallOptions = {}
   ): Promise<{ text: string }> {
+    options.signal?.throwIfAborted();
     if (!this.apiKey && isOpenAIHostedUrl(this.baseUrl)) {
       throw new Error("STT_API_KEY or OPENAI_API_KEY is required");
     }
 
+    if (!input.data.byteLength || !input.mimeType.trim() || /[\r\n]/.test(input.mimeType)) {
+      throw new Error("STT requires non-empty audio and a valid MIME type");
+    }
     const formData = new FormData();
     formData.append("model", this.model);
     formData.append(
@@ -217,16 +216,24 @@ export class OpenAIWhisperProvider implements STTProvider {
       signal: options.signal
     });
 
-    if (!response.ok) {
-      const body = await response.text();
-      throw new Error(`OpenAI-compatible STT API error ${response.status}: ${body}`);
+    const body = responseBody(response, "OpenAI-compatible STT API");
+    const decoder = new TextDecoder();
+    let json = "";
+    for await (const chunk of readBody(body, options.signal)) {
+      json += decoder.decode(chunk, { stream: true });
+      if (json.length > MAX_PROVIDER_TEXT_LENGTH) throw new Error("STT response too large");
     }
-
-    const parsed = (await response.json()) as { text?: unknown };
-    if (typeof parsed.text !== "string") {
+    options.signal?.throwIfAborted();
+    let parsed: { text?: unknown; error?: unknown };
+    try {
+      parsed = JSON.parse(json + decoder.decode());
+    } catch {
+      throw new Error("OpenAI-compatible STT API returned invalid JSON");
+    }
+    if (parsed?.error != null) throw new Error("OpenAI-compatible STT API returned an invalid response");
+    if (typeof parsed?.text !== "string" || !parsed.text.trim()) {
       throw new Error("OpenAI-compatible STT API returned no text");
     }
-
     return { text: parsed.text };
   }
 }
@@ -265,11 +272,13 @@ export class OpenAITTSProvider implements TTSProvider {
     input: TTSSynthesisInput,
     options: ProviderCallOptions = {}
   ): AsyncIterable<TTSStreamChunk> {
+    options.signal?.throwIfAborted();
     if (!this.apiKey && isOpenAIHostedUrl(this.baseUrl)) {
       throw new Error("TTS_API_KEY or OPENAI_API_KEY is required");
     }
 
-    const format = input.format ?? this.format;
+    if (!input.text.trim()) throw new Error("TTS requires non-empty text");
+    const format = firstNonEmpty(input.format) ?? this.format;
     const response = await fetch(`${this.baseUrl}/audio/speech`, {
       method: "POST",
       headers: {
@@ -279,52 +288,33 @@ export class OpenAITTSProvider implements TTSProvider {
       body: JSON.stringify({
         model: this.model,
         input: input.text,
-        voice: input.voice ?? this.voice,
+        voice: firstNonEmpty(input.voice) ?? this.voice,
         response_format: format
       }),
       signal: options.signal
     });
 
-    if (!response.ok) {
-      const body = await response.text();
-      throw new Error(`OpenAI-compatible TTS API error ${response.status}: ${body}`);
+    const body = responseBody(response, "OpenAI-compatible TTS API");
+    if (/^(text\/|application\/(?:[^;]+\+)?json)/i.test(response.headers.get("content-type") ?? "")) {
+      void body.cancel().catch(() => undefined);
+      throw new Error("OpenAI-compatible TTS API returned non-audio content");
     }
-
-    if (!response.body) {
-      throw new Error("OpenAI-compatible TTS API returned no response body");
-    }
-
-    const reader = response.body.getReader();
     const mimeType = mimeTypeForAudioFormat(format);
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-
-        yield {
-          audio: value,
-          mimeType,
-          format,
-          sampleRate: input.sampleRate
-        };
-      }
-    } catch (error) {
-      if (options.signal?.aborted) {
-        return;
-      }
-      throw error;
-    } finally {
-      await reader.cancel().catch(() => undefined);
+    let received = false;
+    for await (const audio of readBody(body, options.signal)) {
+      if (options.signal?.aborted) return;
+      received = true;
+      yield { audio, mimeType, format, sampleRate: input.sampleRate };
+    }
+    if (!received && !options.signal?.aborted) {
+      throw new Error("OpenAI-compatible TTS API returned empty audio");
     }
   }
 }
 
 export function isOpenAIHostedUrl(value: string): boolean {
   try {
-    return new URL(value).hostname.toLowerCase() === "api.openai.com";
+    return new URL(value).hostname.toLowerCase().replace(/\.$/, "") === "api.openai.com";
   } catch {
     // Invalid provider URLs should not accidentally bypass credential checks.
     return true;
@@ -340,7 +330,7 @@ function stripTrailingSlash(value: string): string {
 }
 
 function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
-  return values.find((value) => value !== undefined && value.trim().length > 0);
+  return values.find((value) => value !== undefined && value.trim().length > 0)?.trim();
 }
 
 function filenameForMimeType(mimeType: string): string {
@@ -378,10 +368,95 @@ function mimeTypeForAudioFormat(format: string): string {
   }
 }
 
-function readSseDataLines(event: string): string[] {
-  return event
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice("data:".length).trim())
-    .filter(Boolean);
+function responseBody(response: Response, provider: string): ReadableStream<Uint8Array> {
+  if (!response.ok) {
+    // Error bodies can be unbounded and contain credentials or user audio/text.
+    void response.body?.cancel().catch(() => undefined);
+    throw new Error(`${provider} error ${response.status}`);
+  }
+  if (!response.body) throw new Error(`${provider} returned no response body`);
+  return response.body;
+}
+
+async function* readBody(body: ReadableStream<Uint8Array>, signal?: AbortSignal) {
+  const reader = body.getReader();
+  let released = false;
+  const cancel = () => {
+    if (released) return;
+    released = true;
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    while (!signal?.aborted) {
+      const { done, value } = await reader.read();
+      if (done || signal?.aborted) return;
+      if (value.byteLength) yield value;
+    }
+  } catch (error) {
+    if (!signal?.aborted) throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    cancel();
+  }
+}
+
+async function* sseEvents(body: ReadableStream<Uint8Array>, signal?: AbortSignal) {
+  const decoder = new TextDecoder();
+  let line = "";
+  let afterCR = false;
+  let data: string[] = [];
+  let size = 0;
+
+  function* consume(text: string) {
+    // A CR can be a standalone delimiter or half of a CRLF across reads.
+    for (const part of text.split(/([\r\n])/)) {
+      if (!part) continue;
+      if (afterCR && part === "\n") {
+        afterCR = false;
+        continue;
+      }
+      afterCR = part === "\r";
+      if (!afterCR && part !== "\n") {
+        size += part.length;
+        if (size > MAX_PROVIDER_TEXT_LENGTH) throw new Error("SSE event too large");
+        line += part;
+        continue;
+      }
+      if (!line) {
+        size = 0;
+        const event = data.join("\n").trim();
+        if (event) {
+          // A few compatible servers put separate complete chunks on adjacent
+          // data lines. Preserve those while joining true multiline JSON.
+          if (data.length > 1 && data.every(isCompleteDataLine)) {
+            for (const value of data) if (value.trim()) yield value.trim();
+          } else {
+            yield event;
+          }
+        }
+        data = [];
+      } else if (line === "data" || line.startsWith("data:")) {
+        data.push(line.slice(5).replace(/^ /, ""));
+      }
+      line = "";
+    }
+  }
+
+  for await (const chunk of readBody(body, signal)) {
+    yield* consume(decoder.decode(chunk, { stream: true }));
+  }
+  // Some compatible servers close immediately after the last data line.
+  if (!signal?.aborted) yield* consume(decoder.decode() + "\n\n");
+}
+
+function isCompleteDataLine(line: string): boolean {
+  if (!line.trim() || line.trim() === "[DONE]") return true;
+  try {
+    JSON.parse(line);
+    return true;
+  } catch {
+    return false;
+  }
 }
