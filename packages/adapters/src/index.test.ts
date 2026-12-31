@@ -217,6 +217,26 @@ test("DONE cancels an open response and ignores trailing data", async () => {
   assert.equal(body.locked, false);
 });
 
+test("HTTP success with no usable streamed reply fails without exposing provider output", async () => {
+  for (const body of [
+    "", '{"error":{"message":"private"}}', "<html>private</html>", ": ping\n\n",
+    'data: {"choices":[]}\n\ndata: [DONE]\n\n'
+  ]) {
+    const response = new Response(body);
+    mockResponse(response);
+    await assert.rejects(collect(llm.streamText([])), (error: Error) =>
+      /no text/.test(error.message) && !error.message.includes("private"));
+    assert.equal(response.body?.locked, false);
+  }
+});
+
+test("malformed choices cannot silently truncate a partially streamed reply", async () => {
+  for (const choices of [{}, [null], [{ delta: "private" }]]) {
+    mockResponse(new Response(event("prefix") + "\n\ndata: " + JSON.stringify({ choices })));
+    await assert.rejects(collect(llm.streamText([])), /invalid stream event/);
+  }
+});
+
 test.each(["data: {secret", "data: null", 'data: {"error":"secret"}', event(42)])(
   "malformed SSE fails without disclosing data (%s)", async (line) => {
     const response = new Response(line + "\n\n");
@@ -301,6 +321,14 @@ test("STT rejects empty input, malformed responses and empty transcripts", async
     mockResponse(new Response(json));
     await assert.rejects(stt.transcribe(input), /invalid JSON|no text/);
   }
+});
+
+test("STT never treats an error response containing text as a transcript", async () => {
+  mockResponse(Response.json({ text: "private", error: { message: "private" } }));
+  await assert.rejects(stt.transcribe(input), (error: Error) =>
+    /invalid/.test(error.message) && !error.message.includes("private"));
+  mockResponse(Response.json({ text: "actual", error: null }));
+  assert.deepEqual(await stt.transcribe(input), { text: "actual" });
 });
 
 test("TTS uses override or configured options and rejects empty or non-audio payloads", async () => {

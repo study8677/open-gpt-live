@@ -126,23 +126,41 @@ export class OpenAILLMProvider implements LLMProvider {
     });
 
     const body = responseBody(response, "OpenAI-compatible API");
+    let receivedText = false;
     for await (const event of sseEvents(body, options.signal)) {
-      if (options.signal?.aborted || event === "[DONE]") return;
+      if (options.signal?.aborted) return;
+      if (event === "[DONE]") break;
       let parsed: OpenAIChatCompletionChunk;
       try {
         parsed = JSON.parse(event);
       } catch {
         throw new Error("OpenAI-compatible API returned invalid SSE JSON");
       }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.error != null) {
+      if (
+        !parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.error != null ||
+        (parsed.choices !== undefined && !Array.isArray(parsed.choices))
+      ) {
         throw new Error("OpenAI-compatible API returned an invalid stream event");
       }
-      const delta = parsed.choices?.[0]?.delta?.content;
+      // Usage-only events can omit choices or supply an empty array.
+      if (!parsed.choices?.length) continue;
+      const choice = parsed.choices[0];
+      if (
+        !choice || typeof choice !== "object" || Array.isArray(choice) ||
+        (choice.delta != null && (typeof choice.delta !== "object" || Array.isArray(choice.delta)))
+      ) {
+        throw new Error("OpenAI-compatible API returned an invalid stream event");
+      }
+      const delta = choice.delta?.content;
       if (delta == null || delta === "") continue;
       if (typeof delta !== "string") {
         throw new Error("OpenAI-compatible API returned an invalid text delta");
       }
+      receivedText = true;
       yield { delta };
+    }
+    if (!receivedText && !options.signal?.aborted) {
+      throw new Error("OpenAI-compatible API returned no text");
     }
   }
 }
@@ -206,12 +224,13 @@ export class OpenAIWhisperProvider implements STTProvider {
       if (json.length > MAX_PROVIDER_TEXT_LENGTH) throw new Error("STT response too large");
     }
     options.signal?.throwIfAborted();
-    let parsed: { text?: unknown };
+    let parsed: { text?: unknown; error?: unknown };
     try {
       parsed = JSON.parse(json + decoder.decode());
     } catch {
       throw new Error("OpenAI-compatible STT API returned invalid JSON");
     }
+    if (parsed?.error != null) throw new Error("OpenAI-compatible STT API returned an invalid response");
     if (typeof parsed?.text !== "string" || !parsed.text.trim()) {
       throw new Error("OpenAI-compatible STT API returned no text");
     }
