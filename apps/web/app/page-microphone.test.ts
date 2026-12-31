@@ -837,7 +837,7 @@ it("announces an immediate text failure once and clears it on a manual retry", (
   assert.ok(!textOf(retried.tree).includes(message));
 });
 
-describe("cancelled text replies", () => {
+describe("text reply lifecycle", () => {
   function send(text: string): string {
     const input = descendants(hooks.render(Home)).find(node => node.props["aria-label"] === "Message");
     assert.ok(input?.props.onChange);
@@ -862,6 +862,81 @@ describe("cancelled text replies", () => {
       .filter(node => node.type === "article")
       .map(node => textOf(node));
   }
+
+  it("keeps request errors terminal with an older gateway", () => {
+    receive({ type: "session.start", sessionId: "legacy", status: "ready" });
+    assert.deepEqual(socket.sent, []);
+    const requestId = send("Question");
+    receive({ type: "llm.delta", requestId, delta: "First." });
+    receive({ type: "tts.start", requestId, format: "mp3", mimeType: "audio/mpeg" });
+    receive({ type: "error", requestId, message: "Old gateway failure" });
+    receive({ type: "llm.done", requestId, reason: "error" });
+    receive({ type: "tts.end", requestId, reason: "error" });
+    receive({ type: "llm.delta", requestId, delta: "Too late" });
+    assert.deepEqual(transcript(), ["YouQuestion", "AssistantFirst."]);
+    assert.ok(textOf(hooks.render(Home)).includes("Old gateway failure"));
+    assert.equal(button(hooks.render(Home), "Stop").disabled, true);
+    send("Retry");
+  });
+
+  it("rejects a malformed speech capability without opting in", () => {
+    receive({ type: "session.start", sessionId: "bad", status: "ready", speechOnlyErrors: "true" });
+    assert.deepEqual(socket.sent, []);
+    assert.ok(textOf(hooks.render(Home)).includes("invalid gateway message"));
+  });
+
+  for (const early of [true, false]) {
+    it(`keeps the answer when speech fails ${early ? "before" : "after"} text finishes`, () => {
+      receive({ type: "session.start", sessionId: "new", status: "ready", speechOnlyErrors: true });
+      assert.deepEqual(socket.sent, [{ type: "session.start", speechOnlyErrors: true }]);
+      const requestId = send("Question");
+      receive({ type: "llm.delta", requestId, delta: "First. " });
+      if (!early) receive({ type: "llm.done", requestId, reason: "stop" });
+      receive({ type: "tts.start", requestId, format: "mp3", mimeType: "audio/mpeg" });
+      receive({ type: "tts.end", requestId, reason: "error" });
+      if (early) {
+        assert.equal(button(hooks.render(Home), "Stop").disabled, false);
+        receive({ type: "llm.delta", requestId, delta: "Second." });
+        receive({ type: "llm.done", requestId, reason: "stop" });
+      }
+      receive({ type: "llm.delta", requestId, delta: "Too late" });
+      const tree = hooks.render(Home);
+      assert.equal(button(tree, "Stop").disabled, true);
+      const warning = descendants(tree).find(
+        node => node.props.role === "status" && textOf(node).includes("Speech is unavailable")
+      );
+      assert.ok(warning);
+      assert.deepEqual(transcript(), ["YouQuestion", early ? "AssistantFirst. Second." : "AssistantFirst. "]);
+      send("Retry");
+      assert.ok(!textOf(hooks.render(Home)).includes("Speech is unavailable"));
+    });
+  }
+
+  it("stops failed playback and still lets the user interrupt the text", () => {
+    const play = vi.fn(async () => {});
+    const pause = vi.fn();
+    vi.stubGlobal("Audio", class extends EventTarget {
+      play = play;
+      pause = pause;
+    });
+
+    const requestId = send("Question");
+    receive({ type: "llm.delta", requestId, delta: "Partial" });
+    receive({ type: "tts.start", requestId, format: "mp3", mimeType: "audio/mpeg" });
+    const chunk = { type: "tts.chunk", requestId, mimeType: "audio/mpeg", chunk: "AQ==" };
+    receive({ ...chunk, sequence: 0 });
+    receive({ ...chunk, sequence: 1 });
+    receive({ type: "tts.end", requestId, reason: "error" });
+    receive({ ...chunk, sequence: 0 });
+    assert.equal(play.mock.calls.length, 1);
+    assert.equal(pause.mock.calls.length, 1);
+    button(hooks.render(Home), "Stop").onClick?.();
+    const frame = JSON.parse(socket.send.mock.calls.at(-1)![0]);
+    assert.equal(frame.type, "interrupt");
+    assert.equal(frame.requestId, requestId);
+    receive({ type: "llm.delta", requestId, delta: "Too late" });
+    assert.deepEqual(transcript(), ["YouQuestion", "AssistantPartial"]);
+  });
 
   for (const ending of ["error", "disconnect", "interrupt", "llm.done", "tts.end"] as const) {
     it(`removes only the pending reply after ${ending} and ignores late events`, () => {
