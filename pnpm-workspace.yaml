@@ -1,6 +1,8 @@
 packages:
   - "apps/*"
   - "packages/*"
+# Keep inline environment assignments in the demo and start scripts portable.
+shellEmulator: true
 onlyBuiltDependencies:
   - esbuild
 allowBuilds:
