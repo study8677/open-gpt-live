@@ -31,7 +31,7 @@ The browser still shows microphone controls, but text chat is the only path that
 
 ```dotenv
 OPENAI_API_KEY=sk-...
-STT_MODEL=whisper-1
+STT_MODEL=gpt-transcribe
 TTS_ENABLED=true
 TTS_MODEL=tts-1
 TTS_VOICE=alloy
@@ -79,7 +79,27 @@ This experimental profile points the HTTP adapters at Ollama and Speaches. Expli
 | --- | --- | --- |
 | `STT_API_KEY` | `OPENAI_API_KEY` | STT-specific credential. Required for hosted OpenAI; optional for an explicit self-hosted HTTP base URL. |
 | `STT_BASE_URL` | `OPENAI_BASE_URL` | Batch transcription API base URL. |
-| `STT_MODEL` | `whisper-1` | Batch transcription model used for push-to-talk and fallback. |
+| `STT_MODEL` | `gpt-transcribe` (hosted); `whisper-1` (custom/local) | Batch transcription model used for push-to-talk and fallback. An explicit value always overrides the default. |
+
+OpenAI's hosted `whisper-1` is scheduled to shut down on February 26, 2027
+([deprecation schedule](https://developers.openai.com/api/docs/deprecations)).
+For hosted STT, remove the previous `STT_MODEL=whisper-1` line from an existing
+`.env` (or set it to `gpt-transcribe`). The default is selected from the effective
+batch endpoint (`STT_BASE_URL`, falling back to `OPENAI_BASE_URL`); custom and
+local endpoints retain the previous default. An explicit model is never
+rewritten, including the local AI profile's Faster Whisper model.
+
+The hosted replacement follows the official [file transcription guide](https://developers.openai.com/api/docs/guides/speech-to-text):
+a completed WebM, MP4 or WAV recording is sent as multipart audio and model
+fields to `/v1/audio/transcriptions`; the adapter consumes the JSON transcript's
+`text` field. Audio remains routed to the configured batch provider (a hosted
+provider receives the recording). The adapter ignores additional language
+metadata. As of December 31, 2026, OpenAI lists
+[`gpt-transcribe`](https://developers.openai.com/api/docs/models/gpt-transcribe)
+at $0.0045 per minute ($0.006 for [`whisper-1`](https://developers.openai.com/api/docs/models/whisper-1));
+the new model requires a supported paid API tier. Recognition output and
+latency may differ. This does not change the separately configured Realtime
+WebSocket adapter or its model.
 
 ## Realtime STT
 

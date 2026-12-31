@@ -184,7 +184,8 @@ export class OpenAIWhisperProvider implements STTProvider {
       ) ??
         "https://api.openai.com/v1"
     );
-    this.model = firstNonEmpty(config.model, process.env.STT_MODEL) ?? "whisper-1";
+    this.model = firstNonEmpty(config.model, process.env.STT_MODEL) ??
+      (isOpenAIHostedUrl(this.baseUrl) ? "gpt-transcribe" : "whisper-1");
   }
 
   async transcribe(

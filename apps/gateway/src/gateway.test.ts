@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createConnection } from "node:net";
+import { OpenAIWhisperProvider } from "@open-gpt-live/adapters";
 import type {
   LLMMessage,
   LLMProvider,
@@ -529,6 +530,111 @@ test("push-to-talk chunks aggregate before final transcription", async () => {
       WS_EVENTS.LLM_DONE
     ]);
   });
+});
+
+test("hosted batch STT uses the supported model for push-to-talk and Realtime fallback", async () => {
+  const requests: Array<{ url: string; model: FormDataEntryValue | null; file: File }> = [];
+  vi.stubEnv("STT_MODEL", "");
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    const form = await new Request(url, init).formData();
+    const file = form.get("file");
+    assert.ok(file instanceof File);
+    requests.push({ url, model: form.get("model"), file });
+    return Response.json({ text: "hosted transcript", languages: [{ code: "en" }] });
+  }));
+  try {
+    const stt = new OpenAIWhisperProvider({
+      apiKey: "test-key",
+      baseUrl: "https://api.openai.com/v1"
+    });
+    const providers = defaultProviders({
+      stt,
+      streamingStt: {
+        async createSession() {
+          throw new Error("realtime unavailable");
+        }
+      }
+    });
+    await withGateway(providers, {}, async (client) => {
+      client.send(audioChunk("hosted-ptt", [1, 2], 0, false, "ptt"));
+      client.send(audioChunk("hosted-ptt", [3, 4], 1, true, "ptt"));
+      await client.waitFor(isDone("hosted-ptt", "stop"));
+
+      liveStart(client, "hosted-fallback");
+      client.send(audioChunk("hosted-fallback", [1, 0, 2, 0], 0, false, "live", "audio/pcm;rate=24000"));
+      liveEnd(client, "hosted-fallback");
+      await client.waitFor(isDone("hosted-fallback", "stop"));
+
+      for (const requestId of ["hosted-ptt", "hosted-fallback"]) {
+        const final = client.messages.find(
+          (message) => message.type === WS_EVENTS.TRANSCRIPT_FINAL && message.requestId === requestId
+        );
+        assert.equal(final?.type === WS_EVENTS.TRANSCRIPT_FINAL ? final.text : undefined, "hosted transcript");
+      }
+    });
+    assert.deepEqual(requests.map(({ url, model, file }) => [url, model, file.type]), [
+      ["https://api.openai.com/v1/audio/transcriptions", "gpt-transcribe", "audio/webm"],
+      ["https://api.openai.com/v1/audio/transcriptions", "gpt-transcribe", "audio/wav"]
+    ]);
+    assert.deepEqual([...new Uint8Array(await requests[0].file.arrayBuffer())], [1, 2, 3, 4]);
+    const wav = Buffer.from(await requests[1].file.arrayBuffer());
+    assert.equal(wav.subarray(0, 4).toString(), "RIFF");
+    assert.deepEqual([...wav.subarray(44)], [1, 0, 2, 0]);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+test("hosted batch STT cancellation, empty and failed transcripts leave subsequent requests usable", async () => {
+  let cancellationSignal: AbortSignal | undefined;
+  vi.stubEnv("STT_MODEL", "");
+  const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+    const request = fetch.mock.calls.length;
+    if (request === 1) {
+      cancellationSignal = init.signal ?? undefined;
+      await waitForAbort(cancellationSignal);
+      return Response.json({ text: "late transcript" });
+    }
+    if (request === 2) return Response.json({ text: " ", languages: [] });
+    if (request === 3) return new Response("unavailable", { status: 503 });
+    return Response.json({ text: "recovered", languages: [{ code: "en" }] });
+  });
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const stt = new OpenAIWhisperProvider({
+      apiKey: "test-key",
+      baseUrl: "https://api.openai.com/v1"
+    });
+    await withGateway(defaultProviders({ stt }), {}, async (client) => {
+      client.send(audioChunk("hosted-cancel", [1], 0, true, "ptt"));
+      await waitUntil(() => !!cancellationSignal);
+      client.send({ type: WS_EVENTS.INTERRUPT, requestId: "hosted-cancel", reason: "cancel" });
+      await barrier(client, "hosted-cancellation-complete");
+      assert.equal(cancellationSignal?.aborted, true);
+
+      client.send(audioChunk("hosted-empty", [2], 0, true, "ptt"));
+      await client.waitFor(isDone("hosted-empty", "error"));
+      client.send(audioChunk("hosted-failed", [3], 0, true, "ptt"));
+      await client.waitFor(isDone("hosted-failed", "error"));
+      client.send(audioChunk("hosted-retry", [4], 0, true, "ptt"));
+      await client.waitFor(isDone("hosted-retry", "stop"));
+
+      const finals = client.messages.filter((message) => message.type === WS_EVENTS.TRANSCRIPT_FINAL);
+      assert.deepEqual(finals.map((message) => [message.requestId, message.text]), [
+        ["hosted-retry", "recovered"]
+      ]);
+    });
+    assert.equal(fetch.mock.calls.length, 4);
+    for (const [url, init] of fetch.mock.calls) {
+      assert.equal(url, "https://api.openai.com/v1/audio/transcriptions");
+      assert.ok(init.body instanceof FormData);
+      assert.equal(init.body.get("model"), "gpt-transcribe");
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });
 
 test("oversized audio is rejected and its turn state is cleared", async () => {
