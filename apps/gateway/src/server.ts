@@ -13,21 +13,13 @@ import { loadProjectEnvironment } from "./environment.js";
 import { createGatewayServer } from "./gateway.js";
 import { createJsonLogger } from "./logger.js";
 
-loadProjectEnvironment();
-
 void main().catch((error: unknown) => {
-  console.error(
-    JSON.stringify({
-      timestamp: new Date().toISOString(),
-      level: "error",
-      event: "gateway.start_failed",
-      error: error instanceof Error ? error.message : String(error)
-    })
-  );
+  createJsonLogger("error").error("gateway.start_failed", { error });
   process.exitCode = 1;
 });
 
 async function main(): Promise<void> {
+  loadProjectEnvironment();
   const config = loadGatewayRuntimeConfig();
   const logger = createJsonLogger(config.logLevel);
   const ttsProvider = createTtsProvider(config.ttsEnabled);
@@ -72,8 +64,13 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info("gateway.stopping", { signal });
-    await gateway.close();
-    logger.info("gateway.stopped", { signal });
+    try {
+      await gateway.close();
+      logger.info("gateway.stopped", { signal });
+    } catch (error) {
+      logger.error("gateway.stop_failed", { signal, error });
+      process.exitCode = 1;
+    }
   };
 
   process.once("SIGINT", () => void shutdown("SIGINT"));
