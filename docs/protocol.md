@@ -315,7 +315,13 @@ Supported reasons:
 
 - `stop`: normal completion.
 - `interrupted`: user or gateway interrupted the active stream.
-- `error`: provider or gateway error.
+- `error`: speech output failed. Discard queued audio for this request.
+
+A synthesis failure sends `tts.end` with `reason: "error"` without a request-level
+`error`. It can arrive before or after `llm.done`. Keep displaying text deltas until
+`llm.done` and let the user know that speech is unavailable for this reply. The
+next request can use speech again. When deploying the gateway and browser separately,
+update the browser first. Older clients cancel the whole request on a speech error.
 
 ### `playback.ack`
 

@@ -949,13 +949,12 @@ class GatewayConnection {
     this.session.current = run;
     let pendingTtsText = "";
     let ttsQueue = Promise.resolve();
-    let ttsError: unknown;
 
     const enqueueTtsSegment = (text: string, isFinalSegment: boolean): void => {
       ttsQueue = ttsQueue
         .then(async () => {
           if (
-            ttsError ||
+            run.ttsEnded ||
             run.interrupted ||
             run.controller.signal.aborted ||
             this.session.current !== run
@@ -965,10 +964,16 @@ class GatewayConnection {
           await this.streamTtsSegment(run, text, isFinalSegment);
         })
         .catch((error: unknown) => {
-          ttsError ??= error;
-          if (!run.interrupted && !run.controller.signal.aborted) {
-            run.controller.abort("tts error");
+          if (run.interrupted || run.controller.signal.aborted || this.session.current !== run) {
+            return;
           }
+          // Stop queued speech without aborting the text stream that shares this signal.
+          this.config.logger.error("tts.failed", {
+            sessionId: this.session.sessionId,
+            requestId,
+            error: toError(error).message
+          });
+          this.sendTtsEnd(run, "error");
         });
     };
 
@@ -987,7 +992,6 @@ class GatewayConnection {
         }
 
         run.text += chunk.delta;
-        pendingTtsText += chunk.delta;
         if (run.timing.firstLlmDeltaAt === undefined) {
           run.timing.firstLlmDeltaAt = this.config.now();
           this.config.logger.info("latency.llm_first_delta", {
@@ -1004,7 +1008,8 @@ class GatewayConnection {
           delta: chunk.delta
         });
 
-        const ready = takeReadyTtsSegments(pendingTtsText, this.config);
+        if (run.ttsEnded) continue;
+        const ready = takeReadyTtsSegments(pendingTtsText + chunk.delta, this.config);
         pendingTtsText = ready.remainder;
         for (const segment of ready.segments) {
           enqueueTtsSegment(segment, false);
@@ -1012,20 +1017,14 @@ class GatewayConnection {
       }
 
       if (!run.interrupted && this.session.current === run) {
-        if (ttsError) {
-          throw ttsError;
-        }
         if (run.text) {
           this.session.history.push({ role: "assistant", content: run.text });
         }
         this.sendLlmDone(run, "stop");
-        if (pendingTtsText.trim()) {
+        if (!run.ttsEnded && pendingTtsText.trim()) {
           enqueueTtsSegment(pendingTtsText, true);
         }
         await ttsQueue;
-        if (ttsError) {
-          throw ttsError;
-        }
         if (
           run.interrupted ||
           run.controller.signal.aborted ||
@@ -1033,30 +1032,15 @@ class GatewayConnection {
         ) {
           return;
         }
-        this.sendTtsEnd(run, "stop");
-        this.finishRun(run, "done");
+        // Preserve the speech failure in request metrics even when the answer completed.
+        if (run.ttsEnded) {
+          this.finishRun(run, "error");
+        } else {
+          this.sendTtsEnd(run, "stop");
+          this.finishRun(run, "done");
+        }
       }
     } catch (error) {
-      if (ttsError && !run.interrupted) {
-        this.config.logger.error("tts.failed", {
-          sessionId: this.session.sessionId,
-          requestId,
-          error: toError(ttsError).message
-        });
-        this.send({
-          type: "error",
-          requestId,
-          message:
-            ttsError instanceof Error
-              ? ttsError.message
-              : "Unknown TTS gateway error"
-        });
-        this.sendLlmDone(run, "error");
-        this.sendTtsEnd(run, "error");
-        this.finishRun(run, "error");
-        return;
-      }
-
       if (run.controller.signal.aborted || run.interrupted) {
         this.sendLlmDone(run, "interrupted");
         this.sendTtsEnd(run, "interrupted");

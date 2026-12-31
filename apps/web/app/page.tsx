@@ -148,6 +148,7 @@ const reconnectBaseDelayMs = 500;
 const reconnectMaximumDelayMs = 8_000;
 const noSignalTimeoutMs = 4_000;
 const textSendFailure = "The message was not sent because the gateway disconnected.";
+const speechFailure = "Speech is unavailable for this reply. Read the text or try voice again next turn.";
 const noSignalMessage =
   "No microphone signal. Live Mode stopped. Check the input device, unmute it or raise the input level.";
 
@@ -516,7 +517,11 @@ export default function Home() {
           message.requestId,
           message.reason === "error" ? "error" : "interrupted"
         );
+      } else if (ignoredPlaybackRequestsRef.current.has(message.requestId)) {
+        completeRequest(message.requestId);
       } else {
+        const request = requestLifecyclesRef.current.get(message.requestId);
+        if (request) request.textDone = true;
         window.setTimeout(() => {
           if (
             canAcceptRequestEvent(
@@ -582,15 +587,24 @@ export default function Home() {
       ) {
         return;
       }
+      if (ignoredPlaybackRequestsRef.current.has(message.requestId)) return;
+      if (message.reason === "error") {
+        // Speech can fail on either side of llm.done. Only discard playback.
+        ignorePlaybackRequest(message.requestId);
+        setError(speechFailure);
+        if (requestLifecyclesRef.current.get(message.requestId)?.textDone) {
+          completeRequest(message.requestId);
+        } else {
+          transitionRequest(requestLifecyclesRef.current, message.requestId, "responding");
+        }
+        return;
+      }
       const queue = playbackQueuesRef.current.get(message.requestId);
       if (queue) {
         queue.ended = true;
       }
-      if (message.reason !== "stop") {
-        cancelRequest(
-          message.requestId,
-          message.reason === "error" ? "error" : "interrupted"
-        );
+      if (message.reason === "interrupted") {
+        cancelRequest(message.requestId, "interrupted");
       } else if (!queue) {
         completeRequest(message.requestId);
       } else {
@@ -1720,7 +1734,12 @@ export default function Home() {
       ) : micError ? <p className="error" role="alert">{micError}</p> : null}
       {connectionNotice ? <p className="notice">{connectionNotice}</p> : null}
       {error ? (
-        <p className="error" role={error === textSendFailure ? "alert" : undefined}>{error}</p>
+        <p
+          className="error"
+          role={error === textSendFailure ? "alert" : error === speechFailure ? "status" : undefined}
+        >
+          {error}
+        </p>
       ) : null}
 
       <form

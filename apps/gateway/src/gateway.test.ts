@@ -1124,7 +1124,66 @@ test("LLM errors clear the active run before the next request", async () => {
   });
 });
 
-test("TTS errors emit error termination and do not leave an active run", async () => {
+test.each(["continue", "interrupt"])(
+  "an early speech failure leaves text available to %s",
+  async (action) => {
+    const calls: LLMMessage[][] = [];
+    const spoken: string[] = [];
+    let release!: () => void;
+    const secondDelta = new Promise<void>((resolve) => { release = resolve; });
+    const llm: LLMProvider = {
+      async *streamText(messages, options) {
+        calls.push([...messages]);
+        if (calls.length > 1) {
+          yield { delta: "Retry." };
+          return;
+        }
+        yield { delta: "First. Queued. " };
+        await Promise.race([secondDelta, waitForAbort(options?.signal)]);
+        if (!options?.signal?.aborted) yield { delta: "Second." };
+      }
+    };
+    const tts: TTSProvider = {
+      async *synthesize({ text }) {
+        spoken.push(text);
+        if (spoken.length === 1) throw new Error("mock TTS failed");
+        yield audioOutput([5]);
+      }
+    };
+
+    const segments = { ttsSegmentMinLength: 1, ttsSegmentMaxLength: 8 };
+    await withGateway(defaultProviders({ llm, tts }), segments, async (client) => {
+      const requestId = "early";
+      client.send({ type: WS_EVENTS.USER_TEXT, requestId, text: "hello" });
+      await client.waitFor(
+        (m) => m.type === WS_EVENTS.TTS_END && m.requestId === requestId && m.reason === "error"
+      );
+      if (action === "interrupt") {
+        client.send({ type: WS_EVENTS.INTERRUPT, requestId, reason: "stop" });
+      } else {
+        release();
+      }
+      await client.waitFor(isDone(requestId, action === "interrupt" ? "interrupted" : "stop"));
+
+      client.send({ type: WS_EVENTS.USER_TEXT, requestId: "next", text: "again" });
+      await client.waitFor(
+        (m) => m.type === WS_EVENTS.TTS_END && m.requestId === "next" && m.reason === "stop"
+      );
+      assert.deepEqual(spoken, ["First.", "Retry."]);
+      assert.deepEqual(typesFor(client.messages, requestId), [
+        WS_EVENTS.LLM_DELTA, WS_EVENTS.TTS_START, WS_EVENTS.TTS_END,
+        ...(action === "continue" ? [WS_EVENTS.LLM_DELTA] : []),
+        WS_EVENTS.LLM_DONE
+      ]);
+      assert.deepEqual(
+        calls[1].filter((m) => m.role === "assistant").map((m) => m.content),
+        action === "continue" ? ["First. Queued. Second."] : []
+      );
+    });
+  }
+);
+
+test("a late speech failure ends only speech and the next turn can play", async () => {
   let calls = 0;
   const tts: TTSProvider = {
     async *synthesize() {
@@ -1158,15 +1217,10 @@ test("TTS errors emit error termination and do not leave an active run", async (
         message.reason === "stop"
     );
     assert.equal(calls, 2);
-    assert.equal(
-      client.messages.some(
-        (message) =>
-          message.type === "error" &&
-          message.requestId === "tts-error" &&
-          message.message === "mock TTS failed"
-      ),
-      true
-    );
+    assert.ok(client.messages.some(isDone("tts-error", "stop")));
+    assert.deepEqual(typesFor(client.messages, "tts-error"), [
+      WS_EVENTS.LLM_DELTA, WS_EVENTS.LLM_DONE, WS_EVENTS.TTS_START, WS_EVENTS.TTS_END
+    ]);
   });
 });
 
