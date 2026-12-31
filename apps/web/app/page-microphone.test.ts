@@ -132,8 +132,10 @@ class FakeAudioContext {
   createGain() { return { ...audioNode(), gain: { value: 0 } }; }
   async close() {}
 }
+let worklet: FakeWorklet;
 class FakeWorklet {
-  port = { onmessage: null, close() {} };
+  constructor() { worklet = this; }
+  port = { onmessage: null as ((event: MessageEvent) => void) | null, close() {} };
   connect() {}
   disconnect() {}
 }
@@ -248,6 +250,7 @@ describe("push-to-talk startup failure", () => {
     hold.onKeyUp?.({ key: " ", preventDefault() {} });
 
     const pending = hooks.render(Home);
+    assert.equal(button(pending, "Live experimental").disabled, true);
     const input = descendants(pending).find(node => node.props["aria-label"] === "Message");
     assert.ok(input?.props.onChange);
     input.props.onChange({ target: { value: "New text turn" } });
@@ -269,6 +272,7 @@ describe("push-to-talk startup failure", () => {
       "Microphone permission was denied. Text input is still available."
     ]);
     assert.ok(!textOf(tree).includes("Requesting microphone permission"));
+    assert.equal(button(tree, "Live experimental").disabled, false);
     // The active request's ID must survive the old attempt's cleanup.
     assert.equal(button(tree, "Stop").disabled, false);
     assert.equal(button(tree, "Hold to Talk").disabled, true);
@@ -336,7 +340,136 @@ describe("push-to-talk startup failure", () => {
   });
 });
 
+describe("push-to-talk recording ownership", () => {
+  const space = { key: " ", preventDefault() {} };
+  let recorder: TestRecorder;
+  class TestRecorder extends EventTarget {
+    static isTypeSupported() { return false; }
+    mimeType = "";
+    state = "inactive";
+    start() {
+      recorder = this;
+      this.state = "recording";
+    }
+    data(bytes: Promise<ArrayBuffer>) {
+      this.dispatchEvent(Object.assign(new Event("dataavailable"), {
+        data: { size: 1, type: "audio/mp4", arrayBuffer: () => bytes }
+      }));
+    }
+    stop() {
+      this.state = "inactive";
+      this.dispatchEvent(new Event("stop"));
+    }
+  }
+
+  beforeEach(() => { vi.stubGlobal("MediaRecorder", TestRecorder); });
+
+  async function hold() {
+    const stop = vi.fn();
+    getUserMedia = async () => ({ getTracks: () => [{ stop }] });
+    button(hooks.render(Home), "Hold to Talk").onKeyDown?.(space);
+    await flush();
+    return stop;
+  }
+
+  it("releases capture at stop and sends the browser-selected format in capture order", async () => {
+    const stop = await hold();
+    const first = deferred<ArrayBuffer>();
+    recorder.data(first.promise);
+    recorder.data(Promise.resolve(Uint8Array.of(2).buffer));
+    button(hooks.render(Home), "Release").onKeyUp?.(space);
+    await flush();
+    assert.equal(stop.mock.calls.length, 1);
+    assert.equal(socket.sent.length, 0);
+    first.resolve(Uint8Array.of(1).buffer);
+    await flush();
+    const requestId = socket.sent[0].requestId;
+    const frame = { requestId, type: "audio.chunk", turnMode: "ptt", mimeType: "audio/mp4" };
+    assert.deepEqual(socket.sent, [
+      { ...frame, sequence: 0, chunk: "AQ==", isFinal: false },
+      { ...frame, sequence: 1, chunk: "Ag==", isFinal: false },
+      { ...frame, sequence: 2, isFinal: true }
+    ]);
+    socket.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({ type: "error", requestId, message: "transcription failed" })
+    }));
+    const tree = hooks.render(Home);
+    assert.ok(!textOf(tree).includes("Transcribing..."));
+    assert.equal(button(tree, "Stop").disabled, true);
+  });
+
+  it("a cancelled recording finishing late leaves the next recording alone", async () => {
+    const first = deferred<ArrayBuffer>();
+    const stop = await hold();
+    recorder.data(first.promise);
+    button(hooks.render(Home), "Release").onKeyUp?.(space);
+    button(hooks.render(Home), "Stop").onClick?.();
+    const nextStop = await hold();
+    first.resolve(Uint8Array.of(1).buffer);
+    await flush();
+    assert.equal(button(hooks.render(Home), "Release").disabled, false);
+    assert.equal(stop.mock.calls.length, 1);
+    assert.equal(nextStop.mock.calls.length, 0);
+    assert.deepEqual(socket.sent.map((frame) => frame.type), ["interrupt"]);
+  });
+
+  it.each(["encoding", "recorder"])("interrupts partial audio on %s failure", async (mode) => {
+    const stop = await hold();
+    recorder.data(Promise.resolve(Uint8Array.of(1).buffer));
+    await flush();
+    if (mode === "encoding") {
+      recorder.data(Promise.reject(new Error("encoding failed")));
+      button(hooks.render(Home), "Release").onKeyUp?.(space);
+    } else {
+      recorder.dispatchEvent(new Event("error"));
+    }
+    await flush();
+    assert.deepEqual(socket.sent.map((frame) => frame.type), ["audio.chunk", "interrupt"]);
+    assert.equal(socket.sent[1].requestId, socket.sent[0].requestId);
+    assert.equal(stop.mock.calls.length, 1);
+    assert.equal(button(hooks.render(Home), "Stop").disabled, true);
+  });
+});
+
 describe("live mode startup guard", () => {
+  it("does not start push-to-talk capture while live permission is pending", async () => {
+    const permission = deferred<unknown>();
+    const capture = vi.fn(() => permission.promise);
+    getUserMedia = capture;
+    const tree = hooks.render(Home);
+    button(tree, "Live experimental").onClick?.();
+    button(tree, "Hold to Talk").onKeyDown?.({ key: " ", preventDefault() {} });
+    assert.equal(button(hooks.render(Home), "Hold to Talk").disabled, true);
+    assert.equal(capture.mock.calls.length, 1);
+    permission.resolve({ getTracks: () => [] });
+    await flush();
+  });
+
+  it("cancels a live turn when the final marker succeeds but speech_end fails", async () => {
+    getUserMedia = async () => ({ getTracks: () => [] });
+    button(hooks.render(Home), "Live experimental").onClick?.();
+    await flush();
+    socket.send.mockImplementation((data) => {
+      if (JSON.parse(data).type === "vad.speech_end") throw new Error("write failed");
+    });
+    for (const [frames, rms] of [[24, 0.001], [12, 0.2], [20, 0.001]]) {
+      for (let i = 0; i < frames; i++) {
+        now += 50;
+        worklet.port.onmessage?.(new MessageEvent("message", {
+          data: { rms, pcm: new ArrayBuffer(2400), sampleRate: 24000 }
+        }));
+      }
+    }
+    const start = socket.sent.find((frame) => frame.type === "vad.speech_start");
+    assert.ok(start?.requestId);
+    assert.deepEqual(socket.sent.slice(-3).map((frame) => frame.type),
+      ["audio.chunk", "vad.speech_end", "interrupt"]);
+    assert.equal(socket.sent.at(-1)?.requestId, start.requestId);
+    const tree = hooks.render(Home);
+    assert.equal(button(tree, "Stop").disabled, true);
+    assert.ok(!textOf(tree).includes("Transcribing..."));
+  });
+
   it("ignores rapid repeated activation while microphone permission is pending", async () => {
     let calls = 0;
     let stopped = 0;

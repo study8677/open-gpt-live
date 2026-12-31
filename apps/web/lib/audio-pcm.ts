@@ -23,7 +23,7 @@ export class StreamingPcm16Resampler {
 
   constructor(
     inputSampleRate: number,
-    private readonly outputSampleRate = LIVE_PCM_SAMPLE_RATE
+    outputSampleRate = LIVE_PCM_SAMPLE_RATE
   ) {
     this.ratio = inputSampleRate / outputSampleRate;
   }
