@@ -55,7 +55,7 @@ Every message is a JSON object with a `type` field.
 
 Request-scoped messages should include a `requestId`. The browser generates this ID for `user.text`, and the gateway echoes it in `llm.delta` and `llm.done`.
 
-Use a fresh request ID per turn. Starting another text or audio turn supersedes the current turn on that connection. A scoped interrupt only affects the matching request. An interrupt without an ID cancels the active turn.
+Use a fresh request ID per turn. Starting another text or audio turn supersedes the current turn on that connection. The gateway ignores a text submission or speech start that reuses the active ID. A scoped interrupt only affects the matching request. An interrupt without an ID cancels the active turn.
 
 IDs, MIME types, voice names and format names must be nonblank and at most 256 UTF-16 code units long. Sequence numbers and segment indices are non-negative safe integers. Speech timestamps, durations and RMS readings must be finite and non-negative. Browser timestamps and durations may include fractional milliseconds.
 
@@ -142,7 +142,8 @@ Final message:
 
 Gateway behavior:
 
-- Aggregates one recording at a time by `requestId`. Start at sequence zero and increment by one for every frame, including the final marker. Keep the same MIME type and turn mode. Duplicate or missing sequences invalidate the recording.
+- Aggregates one recording at a time by `requestId`. Start at sequence zero and increment by one for every frame, including the final marker. Keep the same MIME type and turn mode. Duplicate or missing sequences during recording invalidate the turn.
+- Reports a malformed first frame with the submitted ID when it is valid and unused. Late frames after the final marker cannot cancel transcription or playback. The gateway remembers the last 64 completed or superseded audio IDs to ignore replays.
 - Accepts standard base64 with or without padding. Only a final marker may omit the chunk or send an empty string. Empty turns never reach STT.
 - Rejects turns larger than 25 MiB or more than 65,536 data frames. Each outbound TTS chunk is also limited to 25 MiB of decoded audio.
 - Transcribes the full turn with the configured STT provider after `isFinal: true`.

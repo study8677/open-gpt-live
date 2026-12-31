@@ -240,7 +240,7 @@ test("interrupted and errored latency logs retain completed milestones", async (
     }
   };
   const tts: TTSProvider = {
-    async *synthesize() {
+    synthesize() {
       now = 130;
       throw new Error("measured tts error");
     }
@@ -299,6 +299,7 @@ test("interrupted and errored latency logs retain completed milestones", async (
 
 test("gateway exposes a no-store health endpoint", async () => {
   const server = await createGatewayServer({
+    host: "127.0.0.1",
     port: 0,
     providers: defaultProviders(),
     healthDetails: { version: "test", realtimeStt: false }
@@ -370,7 +371,7 @@ test("oversized text returns a protocol-valid error scoped to the rejected reque
   });
 });
 
-test("invalid text cannot target an active LLM or audio turn or echo invalid IDs", async () => {
+test("invalid and duplicate text cannot cancel an active LLM or audio turn or echo invalid IDs", async () => {
   const llm: LLMProvider = {
     async *streamText(_messages, options) {
       yield { delta: "started" };
@@ -380,6 +381,7 @@ test("invalid text cannot target an active LLM or audio turn or echo invalid IDs
   await withGateway(defaultProviders({ llm }), {}, async (client) => {
     client.send({ type: "user.text", requestId: "active", text: "hi" });
     await client.waitFor((message) => message.type === "llm.delta");
+    client.send({ type: "user.text", requestId: "active", text: "duplicate" });
     for (const requestId of ["active", "  ", "x".repeat(257), 42]) {
       client.send({ type: "user.text", requestId, text: "" });
     }
@@ -388,8 +390,10 @@ test("invalid text cannot target an active LLM or audio turn or echo invalid IDs
     client.send({ type: "interrupt", requestId: "active" });
     await client.waitFor(isDone("active", "interrupted"));
     client.send(audioChunk("audio", [1], 0, false, "ptt"));
+    client.send({ type: "user.text", requestId: "audio", text: "duplicate" });
     client.send({ type: "user.text", requestId: "audio", text: "" });
     await barrier(client, "checked-audio");
+    assert.deepEqual(typesFor(client.messages, "audio"), []);
     const errors = client.messages.filter((message) => message.type === "error");
     assert.equal(errors.length, 5);
     for (const error of errors) assert.ok(!("requestId" in error));
@@ -398,7 +402,7 @@ test("invalid text cannot target an active LLM or audio turn or echo invalid IDs
 
 test("whitespace-only provider errors remain valid request-scoped server events", async () => {
   const llm: LLMProvider = {
-    async *streamText() { throw new Error("  \n\t  "); }
+    streamText() { throw new Error("  \n\t  "); }
   };
   await withGateway(defaultProviders({ llm }), {}, async (client) => {
     client.send({ type: "user.text", requestId: "blank", text: "hi" });
@@ -413,6 +417,7 @@ test("whitespace-only provider errors remain valid request-scoped server events"
 
 test("a malformed WebSocket frame cannot terminate the gateway process", async () => {
   const server = await createGatewayServer({
+    host: "127.0.0.1",
     port: 0,
     providers: defaultProviders()
   });
@@ -1273,6 +1278,7 @@ test("WebSocket close aborts unfinished LLM and STT provider calls", async () =>
   };
 
   const server = await createGatewayServer({
+    host: "127.0.0.1",
     port: 0,
     providers: defaultProviders({ llm, stt })
   });
@@ -1339,6 +1345,7 @@ async function withGateway(
 ): Promise<void> {
   const server = await createGatewayServer({
     ...options,
+    host: "127.0.0.1",
     port: 0,
     providers
   });
@@ -1707,6 +1714,36 @@ test("a new request supersedes pending STT even if the provider ignores abort", 
   });
 });
 
+test("invalid first audio is scoped, but late frames cannot cancel accepted audio or its reply", async () => {
+  const transcript = deferred<{ text: string }>();
+  const transcribe = vi.fn(() => transcript.promise);
+  const llm: LLMProvider = {
+    async *streamText(_messages, options) {
+      yield { delta: "started" };
+      await waitForAbort(options?.signal);
+    }
+  };
+  await withGateway(defaultProviders({ llm, stt: { transcribe } }), {}, async (client) => {
+    client.send({ ...audioChunk("bad", [1], 0, true, "ptt"), chunk: "!" });
+    const error = await client.waitFor((m) => m.type === "error");
+    assert.ok(error.type === "error" && error.requestId === "bad");
+    liveStart(client);
+    client.send({ ...pcm(), isFinal: true });
+    client.send({ ...pcm(1), chunk: "!" });
+    liveEnd(client);
+    client.send(pcm(1));
+    await barrier(client);
+    assert.equal(transcribe.mock.calls.length, 1);
+    transcript.resolve({ text: "accepted" });
+    await client.waitFor((m) => m.type === "llm.delta");
+    client.send(pcm());
+    await barrier(client, "reply");
+    assert.deepEqual(typesFor(client.messages, "live"), ["transcript.final", "llm.delta"]);
+    client.send({ type: "interrupt" });
+    await client.waitFor(isDone("live", "interrupted"));
+  });
+});
+
 test("interrupt without an ID cancels audio, stale interrupts and chunks leave the new turn intact", async () => {
   const inputs: number[][] = [];
   const stt: STTProvider = {
@@ -1807,30 +1844,47 @@ test.each(["connecting", "committed"])("realtime deadline while %s aborts and fa
   });
 });
 
-test.each(["append", "commit", "end", "error", "throw", "sync-create"])(
-  "realtime failure during %s releases the session and uses one batch fallback", async (phase) => {
+test.each([
+  ["append", "append"], ["commit", "commit"], ["end", "stream"],
+  ["error", "stream"], ["throw", "stream"], ["sync-create", "connect"],
+  ["late-append", "append"], ["late-commit", "commit"]
+])(
+  "realtime failure during %s releases the session and uses one batch fallback", async (phase, reason) => {
     const session = new HangingStreamingSTTSession();
-    const fail = () => { throw new Error("provider failed"); };
-    if (phase === "append") session.appendAudio = fail;
-    if (phase === "commit") session.commit = fail;
+    const ready = deferred<StreamingSTTSession>();
+    const delayed = phase.startsWith("late-");
+    if (!delayed) ready.resolve(session);
+    const warn = vi.fn();
+    const fail = () => { throw new Error("private provider detail"); };
+    if (phase.endsWith("append")) session.appendAudio = fail;
+    if (phase.endsWith("commit")) session.commit = fail;
     if (["end", "error", "throw"].includes(phase)) {
       session[Symbol.asyncIterator] = async function* () {
         if (phase === "throw") fail();
-        if (phase === "error") yield { type: "error", message: "bad" } as const;
+        if (phase === "error") yield { type: "error", message: "private transcript" } as const;
       };
     }
     const close = vi.spyOn(session, "close");
     const batch = vi.fn(async () => ({ text: "recovered" }));
     await withGateway(defaultProviders({
-      streamingStt: { createSession: phase === "sync-create" ? fail : async () => session },
+      streamingStt: { createSession: phase === "sync-create" ? fail : () => ready.promise },
       stt: { transcribe: batch }
-    }), {}, async (client) => {
+    }), {
+      createId: () => "session", logger: { info: vi.fn(), warn, error: vi.fn() }
+    }, async (client) => {
       liveStart(client);
       client.send(pcm());
       liveEnd(client);
+      if (delayed) {
+        await barrier(client, "delayed");
+        ready.resolve(session);
+      }
       await client.waitFor(isDone("live", "stop"));
       assert.equal(batch.mock.calls.length, 1);
       assert.equal(close.mock.calls.length, phase === "sync-create" ? 0 : 1);
+      assert.deepEqual(warn.mock.calls, [["stt.realtime_fallback", {
+        sessionId: delayed ? "delayed" : "session", requestId: "live", reason
+      }]]);
     });
   }
 );
@@ -2051,6 +2105,18 @@ test("TTS failure terminates a stalled LLM before it notices cancellation", asyn
   });
 });
 
+test("invalid TTS metadata ends playback without leaving a missing chunk sequence", async () => {
+  const tts: TTSProvider = {
+    async *synthesize() { yield { ...audioOutput([1]), mimeType: " ".repeat(257) }; }
+  };
+  await withGateway(defaultProviders({ tts }), {}, async (client) => {
+    client.send({ type: "user.text", requestId: "tts", text: "hi" });
+    const end = await client.waitFor((m) => m.type === "tts.end");
+    assert.ok(end.type === "tts.end" && end.reason === "error");
+    assert.ok(client.messages.every((m) => m.type !== "tts.chunk" && parseServerMessage(m).success));
+  });
+});
+
 test("batch PCM accepts trailing whitespace and writes the specified sample rate to WAV", async () => {
   const rates: number[] = [];
   const stt: STTProvider = {
@@ -2081,6 +2147,49 @@ test("PCM rate errors and odd bytes reject before batch STT", async () => {
 
 // Simulate the full wire buffer without allocating a 25 MiB audio fixture.
 const maxBufferedBytes = 4 * Math.ceil(MAX_AUDIO_BYTES / 3) + 4096;
+
+test.each(["transcript", "text", "ptt", "live", "tts"])(
+  "a failed write before %s provider work prevents starting that work", async (stage) => {
+    const streamText = vi.fn(async function* () { yield { delta: "ok" }; });
+    const transcribe = vi.fn(async () => ({ text: "accepted" }));
+    const createSession = vi.fn(async () => new HangingStreamingSTTSession());
+    const synthesize = vi.fn(async function* () { yield audioOutput([1]); });
+    const server = await createGatewayServer({
+      host: "127.0.0.1",
+      providers: {
+        llm: { streamText }, stt: { transcribe },
+        streamingStt: { createSession }, tts: { synthesize }
+      }
+    });
+    try {
+      const client = await TestClient.connect(server.port);
+      const socket = [...server.webSocketServer.clients][0];
+      if (stage !== "transcript" && stage !== "tts") {
+        client.send(audioChunk("prior", [1], 0, false, "ptt"));
+        await barrier(client);
+      }
+      const closed = once(socket, "close");
+      const send = socket.send.bind(socket);
+      socket.send = (data) => {
+        if (stage !== "tts" || JSON.parse(String(data)).type === "tts.start") {
+          throw new Error("write failed");
+        }
+        send(data);
+      };
+      if (stage === "live") liveStart(client);
+      else if (stage === "text" || stage === "tts") {
+        client.send({ type: "user.text", requestId: "next", text: "hi" });
+      } else client.send(audioChunk("next", [2], 0, true, "ptt"));
+      await closed;
+      assert.equal(transcribe.mock.calls.length, stage === "transcript" ? 1 : 0);
+      assert.equal(streamText.mock.calls.length, stage === "tts" ? 1 : 0);
+      assert.equal(createSession.mock.calls.length, 0);
+      assert.equal(synthesize.mock.calls.length, 0);
+    } finally {
+      await server.close();
+    }
+  }
+);
 
 test("a buffered maximum-size base64 frame leaves the socket open for tts.end", async () => {
   const tts: TTSProvider = {

@@ -150,7 +150,7 @@ interface ActiveStreamingTranscription {
   controller: AbortController;
   session?: StreamingSTTSession;
   transcript: string;
-  error?: Error;
+  failure?: "connect" | "stream" | "append" | "commit" | "timeout";
   finish?: (transcript: string) => void;
 }
 
@@ -306,8 +306,16 @@ class GatewayConnection {
     });
   }
 
+  private isConnected(): boolean {
+    return !this.disposed && this.socket.readyState === WebSocket.OPEN;
+  }
+
+  private isActiveRequest(requestId: string): boolean {
+    return requestId === this.session.current?.requestId || requestId === this.session.audioTurn?.requestId;
+  }
+
   private handleRawMessage(raw: string): void {
-    if (this.disposed) {
+    if (!this.isConnected()) {
       return;
     }
 
@@ -327,18 +335,19 @@ class GatewayConnection {
         if (
           input.type === WS_EVENTS.AUDIO_CHUNK &&
           turn?.state === "recording" &&
+          turn.timing.speechEndedAt === undefined &&
           input.requestId === turn.requestId
         ) {
           this.rejectAudioTurn(turn, result.error);
           return;
         }
-        // The client cancels the named request on error. Never cancel an
-        // active turn because a malformed text submission reused its ID.
+        // A scoped error cancels the request in the browser. A malformed
+        // submission must not cancel a turn that has already been accepted.
         if (
-          input.type === WS_EVENTS.USER_TEXT &&
+          (input.type === WS_EVENTS.USER_TEXT || input.type === WS_EVENTS.AUDIO_CHUNK) &&
           isMetadata(input.requestId) &&
-          input.requestId !== this.session.current?.requestId &&
-          input.requestId !== turn?.requestId
+          !this.isActiveRequest(input.requestId) &&
+          (input.type !== WS_EVENTS.AUDIO_CHUNK || !this.retiredAudioIds.has(input.requestId))
         ) {
           requestId = input.requestId;
         }
@@ -400,6 +409,7 @@ class GatewayConnection {
     }
 
     if (message.type === WS_EVENTS.USER_TEXT) {
+      if (message.requestId && this.isActiveRequest(message.requestId)) return;
       const text = message.text.trim();
       this.supersedeAudioTurn();
       void this.handleUserText(
@@ -424,22 +434,24 @@ class GatewayConnection {
       this.interruptCurrentRun("new user message");
     }
 
-    await this.streamAssistantResponse(requestId, timing, text);
+    // Sending a transcript or the previous turn's terminal events can dispose
+    // the connection synchronously, before the next controller exists.
+    if (this.isConnected()) await this.streamAssistantResponse(requestId, timing, text);
   }
 
   private async handleAudioChunk(message: AudioChunkMessage): Promise<void> {
     const { requestId, sequence, turnMode, mimeType } = message;
     let turn = this.session.audioTurn;
     if (turn?.requestId !== requestId) {
-      if (sequence !== 0 || turnMode === "live" || this.retiredAudioIds.has(requestId) ||
-          this.session.current?.requestId === requestId) {
+      if (this.retiredAudioIds.has(requestId) || this.session.current?.requestId === requestId) return;
+      if (sequence !== 0 || turnMode === "live") {
         this.send({ type: "error", requestId, message: "Unexpected audio.chunk for inactive turn" });
         return;
       }
       turn = this.startAudioTurn(requestId, "ptt", mimeType);
+      if (!turn) return;
     }
     if (turn.state !== "recording" || turn.timing.speechEndedAt !== undefined) {
-      this.send({ type: "error", requestId, message: "Audio turn already finalized" });
       return;
     }
     if (sequence !== turn.lastSequence + 1) {
@@ -506,9 +518,14 @@ class GatewayConnection {
     }
   }
 
-  private startAudioTurn(requestId: string, turnMode: "ptt" | "live", mimeType: string): ActiveAudioTurn {
+  private startAudioTurn(
+    requestId: string,
+    turnMode: "ptt" | "live",
+    mimeType: string
+  ): ActiveAudioTurn | undefined {
     this.supersedeAudioTurn();
     this.interruptCurrentRun("new audio turn");
+    if (!this.isConnected()) return;
     const startedAt = this.config.now();
     const turn: ActiveAudioTurn = {
       requestId, turnMode, mimeType,
@@ -534,11 +551,10 @@ class GatewayConnection {
   }
 
   private startLiveAudioTurn(requestId: string): void {
-    if (this.session.audioTurn?.requestId === requestId ||
-        this.session.current?.requestId === requestId || this.retiredAudioIds.has(requestId)) return;
+    if (this.isActiveRequest(requestId) || this.retiredAudioIds.has(requestId)) return;
     const turn = this.startAudioTurn(requestId, "live", "audio/pcm;rate=24000");
     const provider = this.providers.streamingStt;
-    if (!provider) return;
+    if (!turn || !provider) return;
     const streaming = { controller: new AbortController(), transcript: "" };
     turn.streaming = streaming;
     void this.openStreamingSession(turn, streaming, provider);
@@ -549,6 +565,7 @@ class GatewayConnection {
     streaming: ActiveStreamingTranscription,
     provider: StreamingSTTProvider
   ): Promise<void> {
+    let stage: ActiveStreamingTranscription["failure"] = "connect";
     try {
       const session = await provider.createSession({ signal: streaming.controller.signal });
       if (streaming.controller.signal.aborted) {
@@ -557,11 +574,19 @@ class GatewayConnection {
       }
       streaming.session = session;
       // The batch fallback buffer also holds all frames received during connect.
+      stage = "append";
       for (const chunk of turn.chunks) session.appendAudio(chunk);
-      if (streaming.finish) session.commit();
+      if (streaming.finish) {
+        stage = "commit";
+        session.commit();
+      }
+      stage = "stream";
       for await (const event of session) {
         if (streaming.controller.signal.aborted) return;
-        if (event.type === "error") throw new Error(event.message);
+        if (event.type === "error") {
+          this.stopStreaming(streaming, "stream");
+          return;
+        }
         if (event.type === "completed") {
           if (!streaming.finish) throw new Error("Realtime STT completed before commit");
           streaming.finish(event.transcript.trim());
@@ -579,34 +604,36 @@ class GatewayConnection {
           isStable: false
         });
       }
-      throw new Error("Realtime STT ended without a final transcript");
-    } catch (error) {
-      if (!streaming.controller.signal.aborted) {
-        this.stopStreaming(streaming, toError(error));
-      }
+      this.stopStreaming(streaming, "stream");
+    } catch {
+      this.stopStreaming(streaming, stage);
     }
   }
 
   private appendStreamingAudio(turn: ActiveAudioTurn, audio: Buffer): void {
     const streaming = turn.streaming;
-    if (!streaming || streaming.error) return;
+    if (!streaming || streaming.failure) return;
     try {
       if (!/^audio\/pcm\s*;\s*rate=24000$/i.test(turn.mimeType) || audio.byteLength % 2) {
         throw new Error("Realtime STT requires 24 kHz PCM16");
       }
       streaming.session?.appendAudio(audio);
-    } catch (error) {
-      this.stopStreaming(streaming, toError(error));
+    } catch {
+      this.stopStreaming(streaming, "append");
     }
   }
 
-  private stopStreaming(streaming: ActiveStreamingTranscription, error?: Error): void {
+  private stopStreaming(
+    streaming: ActiveStreamingTranscription,
+    failure?: ActiveStreamingTranscription["failure"]
+  ): void {
     if (streaming.controller.signal.aborted) return;
-    streaming.error = error;
+    // Provider errors and remote close reasons can contain transcript data.
+    streaming.failure = failure;
     streaming.finish?.("");
     streaming.controller.abort();
     if (streaming.session) {
-      this.closeStreamingSession(streaming.session, error ? 1011 : 1000, "turn ended");
+      this.closeStreamingSession(streaming.session, failure ? 1011 : 1000, "turn ended");
       streaming.session = undefined;
     }
   }
@@ -626,8 +653,8 @@ class GatewayConnection {
     const streaming = turn.streaming;
     if (streaming && turn.byteLength) {
       turn.state = "transcribing";
-      const transcript = streaming.error ? "" : await this.commitStreaming(streaming);
-      if (this.session.audioTurn !== turn) return;
+      const transcript = streaming.failure ? "" : await this.commitStreaming(streaming);
+      if (!this.isConnected() || this.session.audioTurn !== turn) return;
       if (transcript) {
         this.completeAudioTurn(turn, transcript);
         return;
@@ -635,7 +662,7 @@ class GatewayConnection {
       this.config.logger.warn("stt.realtime_fallback", {
         sessionId: this.session.sessionId,
         requestId,
-        error: streaming.error ?? new Error("Empty realtime transcript")
+        reason: streaming.failure ?? "empty_transcript"
       });
       this.stopStreaming(streaming);
       turn.streaming = undefined;
@@ -649,7 +676,7 @@ class GatewayConnection {
     // Start the deadline at speech end, including any remaining handshake time.
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        this.stopStreaming(streaming, new Error("Realtime STT final transcript timed out"));
+        this.stopStreaming(streaming, "timeout");
       }, this.config.streamingSttFinalTimeoutMs);
       streaming.finish = (text) => {
         clearTimeout(timer);
@@ -658,8 +685,8 @@ class GatewayConnection {
       };
       try {
         streaming.session?.commit();
-      } catch (error) {
-        this.stopStreaming(streaming, toError(error));
+      } catch {
+        this.stopStreaming(streaming, "commit");
       }
     });
   }
@@ -722,7 +749,7 @@ class GatewayConnection {
       turn.turnMode !== "live" ||
       turn.state !== "recording" ||
       turn.partialInFlight ||
-      (turn.streaming !== undefined && turn.streaming.error === undefined) ||
+      (turn.streaming !== undefined && turn.streaming.failure === undefined) ||
       turn.chunks.length === 0
     ) {
       return;
@@ -862,6 +889,7 @@ class GatewayConnection {
           delta: chunk.delta
         });
 
+        if (run.controller.signal.aborted) break;
         if (!this.providers.tts) continue;
         const ready = takeReadyTtsSegments(pendingTtsText + chunk.delta, this.config);
         pendingTtsText = ready.remainder;
@@ -963,6 +991,7 @@ class GatewayConnection {
       });
     }
 
+    if (!this.isConnected()) return;
     run.stage = "tts_streaming";
     run.timing.ttsStartedAt ??= this.config.now();
     const segmentIndex = run.ttsSegmentIndex++;
@@ -982,6 +1011,7 @@ class GatewayConnection {
         return;
       }
       if (!chunk.audio.byteLength) continue;
+      if (!isMetadata(chunk.mimeType)) throw new Error("TTS returned an invalid MIME type");
       bytes += chunk.audio.byteLength;
       if (bytes > MAX_AUDIO_BYTES) throw new Error("TTS segment is too large");
       mimeType = chunk.mimeType;
@@ -1144,7 +1174,7 @@ class GatewayConnection {
   }
 
   private send(message: ServerMessage): void {
-    if (!this.disposed && this.socket.readyState === WebSocket.OPEN) {
+    if (this.isConnected()) {
       const payload = message.type === "error"
         ? { ...message, message: safeMessage(message.message).trim() || "Unknown gateway error" }
         : message;
