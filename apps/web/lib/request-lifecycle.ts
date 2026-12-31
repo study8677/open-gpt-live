@@ -9,6 +9,7 @@ export type RequestPhase =
 
 export interface RequestLifecycle {
   phase: RequestPhase;
+  textDone?: boolean;
   startedAt: number;
   updatedAt: number;
 }

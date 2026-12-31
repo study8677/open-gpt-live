@@ -65,6 +65,7 @@ vi.mock("react", async (importOriginal) => ({
 type Props = {
   children?: ReactNode;
   role?: string;
+  value?: string;
   "aria-label"?: string;
   disabled?: boolean;
   onKeyDown?: (event: object) => void;
@@ -498,6 +499,92 @@ describe("live mode startup guard", () => {
     assert.equal(stopped, 0);
   });
 
+
+  it("keeps push-to-talk idle while Live is requesting microphone permission", async () => {
+    const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    const acquire = vi.fn(() => pending.promise);
+    getUserMedia = acquire;
+    const ready = hooks.render(Home);
+    const staleHold = button(ready, "Hold to Talk");
+    button(ready, "Live experimental").onClick?.();
+    assert.equal(button(hooks.render(Home), "Hold to Talk").disabled, true);
+    staleHold.onKeyDown?.({ key: " ", repeat: false, preventDefault() {} });
+    assert.equal(acquire.mock.calls.length, 1);
+
+    pending.resolve({ getTracks: () => [{ stop() {} }] });
+    await flush();
+    assert.equal(button(hooks.render(Home), "Live on").disabled, false);
+  });
+
+  it("keeps Live idle until a released push-to-talk request settles", async () => {
+    const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    const acquire = vi.fn(() => pending.promise);
+    const stop = vi.fn();
+    getUserMedia = acquire;
+    const ready = hooks.render(Home);
+    const hold = button(ready, "Hold to Talk");
+    const staleLive = button(ready, "Live experimental");
+    const space = { key: " ", repeat: false, preventDefault() {} };
+    hold.onKeyDown?.(space);
+    hold.onKeyUp?.(space);
+    assert.equal(button(hooks.render(Home), "Live experimental").disabled, true);
+    staleLive.onClick?.();
+    assert.equal(acquire.mock.calls.length, 1);
+
+    pending.resolve({ getTracks: () => [{ stop }] });
+    await flush();
+    assert.equal(stop.mock.calls.length, 1);
+    const retry = button(hooks.render(Home), "Live experimental");
+    assert.equal(retry.disabled, false);
+    getUserMedia = async () => ({ getTracks: () => [{ stop() {} }] });
+    retry.onClick?.();
+    await flush();
+    assert.equal(button(hooks.render(Home), "Live on").disabled, false);
+  });
+
+  it("allows keyboard PTT after Live permission denial and blocks Live during capture", async () => {
+    const start = vi.fn();
+    class Recorder extends EventTarget {
+      static isTypeSupported() { return true; }
+      state = "inactive";
+      mimeType = "audio/webm";
+      start() { this.state = "recording"; start(); }
+      stop() { this.state = "inactive"; this.dispatchEvent(new Event("stop")); }
+    }
+    vi.stubGlobal("MediaRecorder", Recorder);
+    const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    const stop = vi.fn();
+    const acquire = vi.fn()
+      .mockImplementationOnce(() => pending.promise)
+      .mockImplementationOnce(async () => ({ getTracks: () => [{ stop }] }));
+    getUserMedia = acquire;
+    const staleLive = button(hooks.render(Home), "Live experimental");
+    staleLive.onClick?.();
+    pending.reject(new DOMException("Denied", "NotAllowedError"));
+    await flush();
+
+    let tree = hooks.render(Home);
+    assert.equal(button(tree, "Hold to Talk").disabled, false);
+    assert.equal(button(tree, "Live experimental").disabled, false);
+    const space = { key: " ", repeat: false, preventDefault() {} };
+    button(tree, "Hold to Talk").onKeyDown?.(space);
+    await flush();
+    tree = hooks.render(Home);
+    assert.equal(acquire.mock.calls.length, 2);
+    assert.equal(start.mock.calls.length, 1);
+    assert.equal(alerts(tree).length, 0);
+    assert.equal(button(tree, "Release").disabled, false);
+    assert.equal(button(tree, "Live experimental").disabled, true);
+    staleLive.onClick?.();
+    assert.equal(acquire.mock.calls.length, 2);
+    assert.ok(!textOf(hooks.render(Home)).includes("Live on"));
+
+    button(tree, "Release").onKeyUp?.(space);
+    await flush();
+    assert.equal(stop.mock.calls.length, 1);
+    assert.ok(!textOf(hooks.render(Home)).includes("Recording..."));
+  });
+
   it("allows retrying after a rejected permission request", async () => {
     let calls = 0;
     let stopped = 0;
@@ -532,6 +619,256 @@ describe("live mode startup guard", () => {
     assert.equal(stopped, 0);
   });
 
+  for (const releaseBeforeReconnect of [false, true]) {
+    it(`keeps pending PTT controls consistent when released ${releaseBeforeReconnect ? "before" : "after"} reconnect`, async () => {
+      const recorderStart = vi.fn();
+      const recorderStop = vi.fn();
+      class Recorder extends EventTarget {
+        static isTypeSupported() { return true; }
+        state = "inactive";
+        mimeType = "audio/webm";
+        start() { this.state = "recording"; recorderStart(); }
+        stop() {
+          this.state = "inactive";
+          recorderStop();
+          this.dispatchEvent(new Event("stop"));
+        }
+      }
+      vi.stubGlobal("MediaRecorder", Recorder);
+      const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+      const stop = vi.fn();
+      const acquire = vi.fn()
+        .mockImplementationOnce(() => pending.promise)
+        .mockImplementationOnce(async () => ({ getTracks: () => [{ stop() {} }] }));
+      getUserMedia = acquire;
+      const space = { key: " ", repeat: false, preventDefault() {} };
+      const ready = hooks.render(Home);
+      const staleHold = button(ready, "Hold to Talk");
+      const staleLive = button(ready, "Live experimental");
+      staleHold.onKeyDown?.(space);
+      assert.equal(button(hooks.render(Home), "Hold to Talk").disabled, false);
+
+      socket.close();
+      socket.dispatchEvent(new Event("close"));
+      let tree = hooks.render(Home);
+      assert.equal(button(tree, "Hold to Talk").disabled, false);
+      if (releaseBeforeReconnect) {
+        button(tree, "Hold to Talk").onKeyUp?.(space);
+        tree = hooks.render(Home);
+        assert.equal(button(tree, "Hold to Talk").disabled, true);
+      }
+      // Reconnect through the page so the new socket has actual page listeners.
+      button(tree, "Reconnect now").onClick?.();
+      socket.open();
+      tree = hooks.render(Home);
+      assert.equal(button(tree, "Live experimental").disabled, true);
+      assert.equal(button(tree, "Hold to Talk").disabled, releaseBeforeReconnect);
+      if (!releaseBeforeReconnect) {
+        button(tree, "Hold to Talk").onKeyUp?.(space);
+        tree = hooks.render(Home);
+        assert.equal(button(tree, "Hold to Talk").disabled, true);
+      }
+      staleHold.onKeyDown?.(space);
+      staleLive.onClick?.();
+      assert.equal(acquire.mock.calls.length, 1);
+
+      pending.resolve({ getTracks: () => [{ stop }] });
+      await flush();
+      tree = hooks.render(Home);
+      assert.equal(stop.mock.calls.length, 1);
+      assert.equal(recorderStart.mock.calls.length, 0);
+      assert.equal(recorderStop.mock.calls.length, 0);
+      assert.equal(button(tree, "Hold to Talk").disabled, false);
+      assert.equal(button(tree, "Live experimental").disabled, false);
+      assert.ok(!textOf(tree).includes("Recording..."));
+      button(tree, "Hold to Talk").onKeyDown?.(space);
+      await flush();
+      assert.equal(acquire.mock.calls.length, 2);
+      assert.equal(recorderStart.mock.calls.length, 1);
+      tree = hooks.render(Home);
+      assert.equal(button(tree, "Release").disabled, false);
+      assert.equal(button(tree, "Live experimental").disabled, true);
+      button(tree, "Release").onKeyUp?.(space);
+      await flush();
+      assert.equal(recorderStop.mock.calls.length, 1);
+      assert.ok(!textOf(hooks.render(Home)).includes("Recording..."));
+      // A duplicate release must not stop the same recording twice.
+      button(hooks.render(Home), "Hold to Talk").onKeyUp?.(space);
+      await flush();
+      assert.equal(recorderStart.mock.calls.length, 1);
+      assert.equal(recorderStop.mock.calls.length, 1);
+    });
+  }
+
+  for (const outcome of ["resolve", "reject"] as const) {
+    it(`clears a cancelled keyboard hold when permission ${outcome}s before reconnect`, async () => {
+      const start = vi.fn();
+      class Recorder extends EventTarget {
+        static isTypeSupported() { return true; }
+        state = "inactive";
+        mimeType = "audio/webm";
+        start() { this.state = "recording"; start(); }
+        stop() { this.state = "inactive"; this.dispatchEvent(new Event("stop")); }
+      }
+      vi.stubGlobal("MediaRecorder", Recorder);
+      const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+      const stop = vi.fn();
+      const acquire = vi.fn()
+        .mockImplementationOnce(() => pending.promise)
+        .mockImplementationOnce(async () => ({ getTracks: () => [{ stop() {} }] }));
+      getUserMedia = acquire;
+      const space = { key: " ", repeat: false, preventDefault() {} };
+      button(hooks.render(Home), "Hold to Talk").onKeyDown?.(space);
+
+      socket.close();
+      socket.dispatchEvent(new Event("close"));
+      assert.equal(button(hooks.render(Home), "Hold to Talk").disabled, false);
+      if (outcome === "resolve") pending.resolve({ getTracks: () => [{ stop }] });
+      else pending.reject(new DOMException("Denied", "NotAllowedError"));
+      await flush();
+
+      let tree = hooks.render(Home);
+      assert.equal(stop.mock.calls.length, outcome === "resolve" ? 1 : 0);
+      assert.equal(start.mock.calls.length, 0);
+      assert.equal(button(tree, "Hold to Talk").disabled, true);
+      assert.equal(button(tree, "Live experimental").disabled, true);
+      // Space is released while disabled: model the browser dropping keyup
+      // by deliberately delivering no release handler before reconnect.
+      button(tree, "Reconnect now").onClick?.();
+      socket.open();
+      tree = hooks.render(Home);
+      assert.equal(button(tree, "Hold to Talk").disabled, false);
+      assert.equal(button(tree, "Live experimental").disabled, false);
+      button(tree, "Hold to Talk").onKeyDown?.(space);
+      await flush();
+
+      assert.equal(acquire.mock.calls.length, 2);
+      assert.equal(start.mock.calls.length, 1);
+      assert.equal(stop.mock.calls.length, outcome === "resolve" ? 1 : 0);
+      tree = hooks.render(Home);
+      assert.equal(button(tree, "Release").disabled, false);
+      assert.equal(button(tree, "Live experimental").disabled, true);
+      button(tree, "Release").onKeyUp?.(space);
+      await flush();
+      assert.ok(!textOf(hooks.render(Home)).includes("Recording..."));
+    });
+  }
+
+  for (const outcome of ["resolve", "reject"] as const) {
+    it(`keeps Live acquisition disabled across reconnect until late ${outcome}, then permits retry`, async () => {
+      const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+      const stop = vi.fn();
+      const acquire = vi.fn()
+        .mockImplementationOnce(() => pending.promise)
+        .mockImplementationOnce(async () => ({ getTracks: () => [{ stop() {} }] }));
+      getUserMedia = acquire;
+      const ready = hooks.render(Home);
+      const staleHold = button(ready, "Hold to Talk");
+      const staleLive = button(ready, "Live experimental");
+      staleLive.onClick?.();
+      socket.close();
+      socket.dispatchEvent(new Event("close"));
+      button(hooks.render(Home), "Reconnect now").onClick?.();
+      socket.open();
+      let tree = hooks.render(Home);
+      assert.equal(button(tree, "Hold to Talk").disabled, true);
+      assert.equal(button(tree, "Live experimental").disabled, true);
+      staleHold.onKeyDown?.({ key: " ", repeat: false, preventDefault() {} });
+      staleLive.onClick?.();
+      assert.equal(acquire.mock.calls.length, 1);
+      if (outcome === "resolve") pending.resolve({ getTracks: () => [{ stop }] });
+      else pending.reject(new DOMException("Denied", "NotAllowedError"));
+      await flush();
+      tree = hooks.render(Home);
+      assert.equal(stop.mock.calls.length, outcome === "resolve" ? 1 : 0);
+      assert.equal(button(tree, "Hold to Talk").disabled, false);
+      assert.equal(button(tree, "Live experimental").disabled, false);
+      // A cancelled acquisition must not activate either capture mode or
+      // announce a stale permission failure on the restored connection.
+      assert.equal(alerts(tree).length, 0);
+      assert.ok(!textOf(tree).includes("Live on"));
+      assert.ok(!textOf(tree).includes("Recording..."));
+      assert.ok(!textOf(tree).includes("Starting live mode..."));
+      assert.equal(button(tree, "Stop").disabled, true);
+      button(tree, "Live experimental").onClick?.();
+      // Retry owns acquisition synchronously, before its promise settles.
+      const retrying = hooks.render(Home);
+      assert.equal(button(retrying, "Live experimental").disabled, true);
+      assert.equal(button(retrying, "Hold to Talk").disabled, true);
+      staleLive.onClick?.();
+      staleHold.onKeyDown?.({ key: " ", repeat: false, preventDefault() {} });
+      assert.equal(acquire.mock.calls.length, 2);
+      await flush();
+      assert.equal(acquire.mock.calls.length, 2);
+      assert.equal(stop.mock.calls.length, outcome === "resolve" ? 1 : 0);
+      tree = hooks.render(Home);
+      assert.equal(button(tree, "Live on").disabled, false);
+      assert.equal(button(tree, "Hold to Talk").disabled, true);
+    });
+  }
+
+  it("starts exactly one PTT recorder after cancelled Live permission settles across reconnect", async () => {
+    const start = vi.fn();
+    const recorderStop = vi.fn();
+    class Recorder extends EventTarget {
+      static isTypeSupported() { return true; }
+      state = "inactive";
+      mimeType = "audio/webm";
+      start() { this.state = "recording"; start(); }
+      stop() {
+        this.state = "inactive";
+        recorderStop();
+        this.dispatchEvent(new Event("stop"));
+      }
+    }
+    vi.stubGlobal("MediaRecorder", Recorder);
+    const pending = deferred<{ getTracks: () => Array<{ stop: () => void }> }>();
+    const lateStop = vi.fn();
+    const retryStop = vi.fn();
+    const acquire = vi.fn()
+      .mockImplementationOnce(() => pending.promise)
+      .mockImplementationOnce(async () => ({ getTracks: () => [{ stop: retryStop }] }));
+    getUserMedia = acquire;
+    const space = { key: " ", repeat: false, preventDefault() {} };
+    const ready = hooks.render(Home);
+    const staleHold = button(ready, "Hold to Talk");
+    button(ready, "Live experimental").onClick?.();
+    socket.close();
+    socket.dispatchEvent(new Event("close"));
+    button(hooks.render(Home), "Reconnect now").onClick?.();
+    socket.open();
+
+    let tree = hooks.render(Home);
+    assert.equal(button(tree, "Hold to Talk").disabled, true);
+    assert.equal(button(tree, "Live experimental").disabled, true);
+    staleHold.onKeyDown?.(space);
+    staleHold.onKeyUp?.(space);
+    assert.equal(acquire.mock.calls.length, 1);
+    pending.resolve({ getTracks: () => [{ stop: lateStop }] });
+    await flush();
+
+    tree = hooks.render(Home);
+    assert.equal(lateStop.mock.calls.length, 1);
+    assert.equal(start.mock.calls.length, 0);
+    assert.equal(button(tree, "Hold to Talk").disabled, false);
+    assert.equal(button(tree, "Live experimental").disabled, false);
+    button(tree, "Hold to Talk").onKeyDown?.(space);
+    await flush();
+    tree = hooks.render(Home);
+    assert.equal(acquire.mock.calls.length, 2);
+    assert.equal(start.mock.calls.length, 1);
+    assert.equal(button(tree, "Live experimental").disabled, true);
+    assert.ok(!textOf(tree).includes("Live on"));
+    button(tree, "Release").onKeyUp?.(space);
+    await flush();
+    button(hooks.render(Home), "Hold to Talk").onKeyUp?.(space);
+    await flush();
+    assert.equal(recorderStop.mock.calls.length, 1);
+    assert.equal(retryStop.mock.calls.length, 1);
+    assert.equal(lateStop.mock.calls.length, 1);
+    assert.ok(!textOf(hooks.render(Home)).includes("Recording..."));
+  });
+
   it("disposes a late stream if the socket disconnects while permission is pending", async () => {
     let calls = 0;
     let stopped = 0;
@@ -557,7 +894,83 @@ describe("live mode startup guard", () => {
   });
 });
 
-describe("cancelled text replies", () => {
+describe("reconnect keyboard focus", () => {
+  function attach(node: Element, target: object) {
+    // The hook harness renders React 18 elements without mounting a DOM.
+    const ref = (node as Element & { ref: { current: unknown } }).ref;
+    assert.ok(ref);
+    ref.current = target;
+  }
+
+  for (const scenario of ["focused", "moved", "failed", "initial"]) {
+    it(`restores focus only on a successful reconnect with the button still focused (${scenario})`, () => {
+      if (scenario === "initial") {
+        hooks.reset();
+      } else {
+        socket.dispatchEvent(new Event("close"));
+      }
+      const tree = hooks.render(Home);
+      const reconnect = descendants(tree).find(node => node.props.children === "Reconnect now");
+      const message = descendants(tree).find(node => node.props["aria-label"] === "Message");
+      assert.ok(reconnect && message);
+      const ownerDocument = { activeElement: {} };
+      const control = { ownerDocument };
+      const focus = vi.fn();
+      attach(reconnect, control);
+      attach(message, { focus });
+      ownerDocument.activeElement = control;
+      message.props.onChange?.({ target: { value: "Unsent draft" } });
+
+      if (scenario !== "initial") reconnect.props.onClick?.();
+      if (scenario === "moved") ownerDocument.activeElement = {};
+      if (scenario === "failed") {
+        socket.dispatchEvent(new Event("error"));
+        socket.dispatchEvent(new Event("close"));
+      } else {
+        socket.open();
+      }
+
+      const next = hooks.render(Home);
+      assert.equal(focus.mock.calls.length, scenario === "focused" ? 1 : 0);
+      assert.equal(textOf(next).includes("Reconnect now"), scenario === "failed");
+      assert.equal(descendants(next).find(node => node.props["aria-label"] === "Message")?.props.value, "Unsent draft");
+      assert.ok(!socket.sent.some(frame => frame.type === "user.text"));
+    });
+  }
+});
+
+it("announces an immediate text failure once and clears it on a manual retry", () => {
+  const composer = () => {
+    const tree = hooks.render(Home);
+    const input = descendants(tree).find(node => node.props["aria-label"] === "Message");
+    const form = descendants(tree).find(node => node.type === "form");
+    assert.ok(input?.props.onChange && form?.props.onSubmit);
+    return { tree, input, submit: form.props.onSubmit };
+  };
+  const draft = "  Try once more  ";
+  const message = "The message was not sent because the gateway disconnected.";
+  const initial = composer();
+  initial.input.props.onChange?.({ target: { value: draft } });
+  socket.send.mockClear().mockImplementationOnce(() => { throw new Error("disconnected"); });
+  composer().submit({ preventDefault() {} });
+
+  const failed = composer();
+  assert.deepEqual(alerts(failed.tree).map(textOf), [message]);
+  assert.equal(failed.input.props.value, draft);
+  assert.equal(button(failed.tree, "Send").disabled, false);
+  assert.equal(socket.send.mock.calls.length, 1);
+
+  failed.submit({ preventDefault() {} });
+  const retried = composer();
+  assert.equal(socket.sent.length, 2);
+  assert.equal(socket.sent[1].type, "user.text");
+  assert.equal(socket.sent[1].text, draft.trim());
+  assert.equal(retried.input.props.value, "");
+  assert.deepEqual(alerts(retried.tree), []);
+  assert.ok(!textOf(retried.tree).includes(message));
+});
+
+describe("text reply lifecycle", () => {
   function send(text: string): string {
     const input = descendants(hooks.render(Home)).find(node => node.props["aria-label"] === "Message");
     assert.ok(input?.props.onChange);
@@ -582,6 +995,81 @@ describe("cancelled text replies", () => {
       .filter(node => node.type === "article")
       .map(node => textOf(node));
   }
+
+  it("keeps request errors terminal with an older gateway", () => {
+    receive({ type: "session.start", sessionId: "legacy", status: "ready" });
+    assert.deepEqual(socket.sent, []);
+    const requestId = send("Question");
+    receive({ type: "llm.delta", requestId, delta: "First." });
+    receive({ type: "tts.start", requestId, format: "mp3", mimeType: "audio/mpeg" });
+    receive({ type: "error", requestId, message: "Old gateway failure" });
+    receive({ type: "llm.done", requestId, reason: "error" });
+    receive({ type: "tts.end", requestId, reason: "error" });
+    receive({ type: "llm.delta", requestId, delta: "Too late" });
+    assert.deepEqual(transcript(), ["YouQuestion", "AssistantFirst."]);
+    assert.ok(textOf(hooks.render(Home)).includes("Old gateway failure"));
+    assert.equal(button(hooks.render(Home), "Stop").disabled, true);
+    send("Retry");
+  });
+
+  it("rejects a malformed speech capability without opting in", () => {
+    receive({ type: "session.start", sessionId: "bad", status: "ready", speechOnlyErrors: "true" });
+    assert.deepEqual(socket.sent, []);
+    assert.ok(textOf(hooks.render(Home)).includes("invalid gateway message"));
+  });
+
+  for (const early of [true, false]) {
+    it(`keeps the answer when speech fails ${early ? "before" : "after"} text finishes`, () => {
+      receive({ type: "session.start", sessionId: "new", status: "ready", speechOnlyErrors: true });
+      assert.deepEqual(socket.sent, [{ type: "session.start", speechOnlyErrors: true }]);
+      const requestId = send("Question");
+      receive({ type: "llm.delta", requestId, delta: "First. " });
+      if (!early) receive({ type: "llm.done", requestId, reason: "stop" });
+      receive({ type: "tts.start", requestId, format: "mp3", mimeType: "audio/mpeg" });
+      receive({ type: "tts.end", requestId, reason: "error" });
+      if (early) {
+        assert.equal(button(hooks.render(Home), "Stop").disabled, false);
+        receive({ type: "llm.delta", requestId, delta: "Second." });
+        receive({ type: "llm.done", requestId, reason: "stop" });
+      }
+      receive({ type: "llm.delta", requestId, delta: "Too late" });
+      const tree = hooks.render(Home);
+      assert.equal(button(tree, "Stop").disabled, true);
+      const warning = descendants(tree).find(
+        node => node.props.role === "status" && textOf(node).includes("Speech is unavailable")
+      );
+      assert.ok(warning);
+      assert.deepEqual(transcript(), ["YouQuestion", early ? "AssistantFirst. Second." : "AssistantFirst. "]);
+      send("Retry");
+      assert.ok(!textOf(hooks.render(Home)).includes("Speech is unavailable"));
+    });
+  }
+
+  it("stops failed playback and still lets the user interrupt the text", () => {
+    const play = vi.fn(async () => {});
+    const pause = vi.fn();
+    vi.stubGlobal("Audio", class extends EventTarget {
+      play = play;
+      pause = pause;
+    });
+
+    const requestId = send("Question");
+    receive({ type: "llm.delta", requestId, delta: "Partial" });
+    receive({ type: "tts.start", requestId, format: "mp3", mimeType: "audio/mpeg" });
+    const chunk = { type: "tts.chunk", requestId, mimeType: "audio/mpeg", chunk: "AQ==" };
+    receive({ ...chunk, sequence: 0 });
+    receive({ ...chunk, sequence: 1 });
+    receive({ type: "tts.end", requestId, reason: "error" });
+    receive({ ...chunk, sequence: 0 });
+    assert.equal(play.mock.calls.length, 1);
+    assert.equal(pause.mock.calls.length, 1);
+    button(hooks.render(Home), "Stop").onClick?.();
+    const frame = JSON.parse(socket.send.mock.calls.at(-1)![0]);
+    assert.equal(frame.type, "interrupt");
+    assert.equal(frame.requestId, requestId);
+    receive({ type: "llm.delta", requestId, delta: "Too late" });
+    assert.deepEqual(transcript(), ["YouQuestion", "AssistantPartial"]);
+  });
 
   for (const ending of ["error", "disconnect", "interrupt", "llm.done", "tts.end"] as const) {
     it(`removes only the pending reply after ${ending} and ignores late events`, () => {

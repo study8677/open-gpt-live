@@ -147,12 +147,15 @@ const recorderTimesliceMs = 250;
 const reconnectBaseDelayMs = 500;
 const reconnectMaximumDelayMs = 8_000;
 const noSignalTimeoutMs = 4_000;
+const textSendFailure = "The message was not sent because the gateway disconnected.";
+const speechFailure = "Speech is unavailable for this reply. Read the text or try voice again next turn.";
 const noSignalMessage =
   "No microphone signal. Live Mode stopped. Check the input device, unmute it or raise the input level.";
 
 export default function Home() {
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectNowRef = useRef<(() => void) | null>(null);
+  const reconnectButtonRef = useRef<HTMLButtonElement | null>(null);
   const reconnectFeedbackRef = useRef(INITIAL_RECONNECT_FEEDBACK);
   const pttRecordingRef = useRef<PushToTalkRecording | null>(null);
   const pttHoldRef = useRef<number | "keyboard" | null>(null);
@@ -185,9 +188,12 @@ export default function Home() {
   const textInputRef = useRef<HTMLInputElement | null>(null);
   const liveModeRef = useRef(false);
   const liveStartingRef = useRef(false);
+  const livePermissionPendingRef = useRef(false);
   const liveListeningRef = useRef(false);
   const [liveStarting, setLiveStarting] = useState(false);
-  const [pttStarting, setPttStarting] = useState(false);
+  const [pttPermissionPending, setPttPermissionPending] = useState(false);
+  const [pttHeld, setPttHeld] = useState(false);
+  const [livePermissionPending, setLivePermissionPending] = useState(false);
   const [connected, setConnected] = useState(false);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("connecting");
@@ -273,6 +279,11 @@ export default function Home() {
           return;
         }
         const restoredConnection = reconnectAttempt > 0;
+        // Check focus before the connected render removes the button.
+        const reconnectButton = reconnectButtonRef.current;
+        if (restoredConnection && reconnectButton && reconnectButton.ownerDocument.activeElement === reconnectButton) {
+          textInputRef.current?.focus();
+        }
         reconnectAttempt = 0;
         setConnected(true);
         setConnectionStatus("connected");
@@ -369,6 +380,9 @@ export default function Home() {
 
   function handleServerMessage(message: ServerMessage): void {
     if (message.type === WS_EVENTS.SESSION_START) {
+      if (message.speechOnlyErrors && socketRef.current) {
+        sendRaw(socketRef.current, { type: WS_EVENTS.SESSION_START, speechOnlyErrors: true });
+      }
       setSessionId(message.sessionId);
       const nextFeedback = applySessionStartFeedback(
         reconnectFeedbackRef.current
@@ -506,7 +520,11 @@ export default function Home() {
           message.requestId,
           message.reason === "error" ? "error" : "interrupted"
         );
+      } else if (ignoredPlaybackRequestsRef.current.has(message.requestId)) {
+        completeRequest(message.requestId);
       } else {
+        const request = requestLifecyclesRef.current.get(message.requestId);
+        if (request) request.textDone = true;
         window.setTimeout(() => {
           if (
             canAcceptRequestEvent(
@@ -572,15 +590,24 @@ export default function Home() {
       ) {
         return;
       }
+      if (ignoredPlaybackRequestsRef.current.has(message.requestId)) return;
+      if (message.reason === "error") {
+        // Speech can fail on either side of llm.done. Only discard playback.
+        ignorePlaybackRequest(message.requestId);
+        setError(speechFailure);
+        if (requestLifecyclesRef.current.get(message.requestId)?.textDone) {
+          completeRequest(message.requestId);
+        } else {
+          transitionRequest(requestLifecyclesRef.current, message.requestId, "responding");
+        }
+        return;
+      }
       const queue = playbackQueuesRef.current.get(message.requestId);
       if (queue) {
         queue.ended = true;
       }
-      if (message.reason !== "stop") {
-        cancelRequest(
-          message.requestId,
-          message.reason === "error" ? "error" : "interrupted"
-        );
+      if (message.reason === "interrupted") {
+        cancelRequest(message.requestId, "interrupted");
       } else if (!queue) {
         completeRequest(message.requestId);
       } else {
@@ -635,7 +662,8 @@ export default function Home() {
       ]);
     });
     if (!sent) {
-      setError("The message was not sent because the gateway disconnected.");
+      setError(textSendFailure);
+      textInputRef.current?.focus();
     }
   }
 
@@ -643,6 +671,7 @@ export default function Home() {
     // A released hold may still be waiting for the permission promise to
     // settle. Don't let a new hold reset that attempt's cancellation.
     if (
+      livePermissionPendingRef.current ||
       pttHoldRef.current !== null ||
       pttPermissionPendingRef.current ||
       liveStartingRef.current ||
@@ -651,12 +680,14 @@ export default function Home() {
       pttRecordingRef.current
     ) return;
     pttHoldRef.current = source;
+    setPttHeld(true);
     void startRecording();
   }
 
   function endPushToTalkHold(source: number | "keyboard"): void {
     if (pttHoldRef.current !== source) return;
     pttHoldRef.current = null;
+    setPttHeld(false);
     stopRecording();
   }
 
@@ -675,7 +706,7 @@ export default function Home() {
 
     try {
       pttPermissionPendingRef.current = true;
-      setPttStarting(true);
+      setPttPermissionPending(true);
       pttStartCancelledRef.current = false;
       setError(null);
       setMicError(null);
@@ -758,8 +789,14 @@ export default function Home() {
       // Permission can fail after a released hold has allowed a newer text turn.
       if (recordingRequestId) clearCurrentRequest(recordingRequestId);
     } finally {
+      // Disconnect can preserve the hold until permission settles. Once the
+      // cancelled acquisition ends, the disabled button may miss its release.
+      if (pttStartCancelledRef.current) {
+        pttHoldRef.current = null;
+        setPttHeld(false);
+      }
       pttPermissionPendingRef.current = false;
-      setPttStarting(false);
+      setPttPermissionPending(false);
     }
   }
 
@@ -843,8 +880,12 @@ export default function Home() {
     }
   }
 
-  function cancelPushToTalkRecording(updateUi = true): void {
-    pttHoldRef.current = null;
+  function cancelPushToTalkRecording(updateUi = true, preservePendingHold = false): void {
+    // A pending hold must still receive its release event across disconnect.
+    if (!preservePendingHold || !pttPermissionPendingRef.current) {
+      pttHoldRef.current = null;
+      if (updateUi) setPttHeld(false);
+    }
     pttStartCancelledRef.current = true;
     const context = pttRecordingRef.current;
     if (!context) {
@@ -902,7 +943,8 @@ export default function Home() {
       cleanupLiveMode(true);
       return;
     }
-    if (liveStartingRef.current || pttPermissionPendingRef.current || pttRecordingRef.current) {
+    if (liveStartingRef.current || livePermissionPendingRef.current ||
+        pttPermissionPendingRef.current || pttRecordingRef.current) {
       return;
     }
 
@@ -918,7 +960,12 @@ export default function Home() {
       setError(null);
       setMicError(null);
       setRecordingStatus("Starting live mode...");
-      const stream = await getAudioInputStream();
+      livePermissionPendingRef.current = true;
+      setLivePermissionPending(true);
+      const stream = await getAudioInputStream().finally(() => {
+        livePermissionPendingRef.current = false;
+        setLivePermissionPending(false);
+      });
       if (
         generation !== liveModeGenerationRef.current ||
         !socketRef.current ||
@@ -1533,7 +1580,7 @@ export default function Home() {
       settleRequestLatency(requestId, "interrupted");
     }
     cleanupAllPlayback();
-    cancelPushToTalkRecording(false);
+    cancelPushToTalkRecording(false, true);
     cleanupLiveMode(false);
     activeRequestIdRef.current = null;
     setActiveRequestId(null);
@@ -1613,6 +1660,7 @@ export default function Home() {
         <span>Session: {sessionId ?? "pending"}</span>
         {!connected ? (
           <button
+            ref={reconnectButtonRef}
             className="secondary"
             type="button"
             onClick={() => reconnectNowRef.current?.()}
@@ -1663,7 +1711,7 @@ export default function Home() {
           <span>{micError}</span>
           <button
             type="button"
-            disabled={!connected || recording || liveStarting}
+            disabled={!connected || recording || liveStarting || livePermissionPending || pttPermissionPending}
             onClick={() => void toggleLiveMode()}
           >
             Retry microphone
@@ -1680,7 +1728,14 @@ export default function Home() {
         </div>
       ) : micError ? <p className="error" role="alert">{micError}</p> : null}
       {connectionNotice ? <p className="notice">{connectionNotice}</p> : null}
-      {error ? <p className="error">{error}</p> : null}
+      {error ? (
+        <p
+          className="error"
+          role={error === textSendFailure ? "alert" : error === speechFailure ? "status" : undefined}
+        >
+          {error}
+        </p>
+      ) : null}
 
       <form
         className="composer"
@@ -1702,7 +1757,7 @@ export default function Home() {
         <button
           className={liveMode ? "recording" : "secondary"}
           type="button"
-          disabled={!connected || liveStarting || pttStarting || (!liveMode && recording)}
+          disabled={!connected || liveStarting || livePermissionPending || pttPermissionPending || (!liveMode && recording)}
           onClick={() => {
             void toggleLiveMode();
           }}
@@ -1713,7 +1768,10 @@ export default function Home() {
           className={recording ? "recording" : "secondary"}
           type="button"
           disabled={
-            liveMode || liveStarting || !connected || (Boolean(activeRequestId) && !recording)
+            pttPermissionPending && pttHeld
+              ? false
+              : liveMode || liveStarting || livePermissionPending || !connected ||
+                pttPermissionPending || (Boolean(activeRequestId) && !recording)
           }
           onPointerDown={(event) => {
             if (!event.isPrimary || event.button !== 0) return;

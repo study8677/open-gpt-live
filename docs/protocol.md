@@ -82,9 +82,22 @@ Confirms the active session.
 {
   "type": "session.start",
   "sessionId": "generated-session-id",
-  "status": "ready"
+  "status": "ready",
+  "speechOnlyErrors": true
 }
 ```
+
+The optional boolean `speechOnlyErrors` in the initial greeting offers independent
+speech errors. A browser that can keep receiving text after `tts.end(error)`
+opts in on that connection by replying once:
+
+```json
+{ "type": "session.start", "speechOnlyErrors": true }
+```
+
+This capability-only reply receives no further greeting. The Gateway uses the
+negotiated value when it starts each assistant response. Missing or false means
+legacy behavior. A browser receiving no offer sends no reply.
 
 ### `user.text`
 
@@ -322,7 +335,21 @@ Supported reasons:
 
 - `stop`: normal completion.
 - `interrupted`: user or gateway interrupted the active stream.
-- `error`: provider or gateway error.
+- `error`: speech output failed. Discard queued audio for this request.
+
+On synthesis failure the Gateway stops generating speech for this reply and
+continues the text stream. The next request can use speech again.
+
+- With `speechOnlyErrors` negotiated, the Gateway sends `tts.end` with
+  `reason: "error"` immediately, before or after `llm.done`. Show a speech warning
+  and keep displaying deltas until `llm.done`.
+- Older clients settle on either error. Without opt-in, the Gateway waits until
+  all text and `llm.done` have been sent before reporting a request-level
+  `error` and `tts.end` with `reason: "error"`. This keeps the visible reply in
+  sync with session history. If interrupted first, the partial reply stays out
+  of history and the usual interruption events replace the deferred error.
+- A request-level `error`, including one from an older Gateway, still ends the
+  request immediately.
 
 ### `playback.ack`
 
