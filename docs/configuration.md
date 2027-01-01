@@ -106,6 +106,29 @@ Realtime STT expects PCM16, mono, 24 kHz input. The adapter times out a pending 
 
 The Gateway splits assistant text into speech segments (defaults: 24 minimum and 240 maximum UTF-16 code units). Sentence punctuation is preferred within the maximum; otherwise a forced split preserves complete Unicode code points, even across streamed deltas. If an embedded Gateway is configured with a one-unit maximum, an indivisible surrogate pair may occupy two units.
 
+### Temporary text-only replies
+
+If hosted speech is unavailable, you can keep text replies while you arrange a
+replacement. This disables speech output for every session on that Gateway.
+Leave working custom speech endpoints and the [local Speaches profile](local-ai.md)
+alone.
+
+1. Save the current setting and set `TTS_ENABLED=false` in the Gateway's active
+   environment. Compose reads the file selected by `OPEN_GPT_LIVE_ENV_FILE`
+   (default `.env`). Editing `.env.example` alone does nothing unless you
+   explicitly selected it.
+2. Restart the Gateway with the updated environment. With Compose, recreate
+   the service using the same project and env-file options as the deployment.
+   For the default setup, run `docker compose up -d --no-deps --force-recreate gateway`.
+   Recreating the service disconnects active sessions.
+3. Check `curl -fsS http://127.0.0.1:8787/healthz` at the Gateway address.
+   Look for `"tts": false`. This confirms the running setting without testing
+   any provider. Reconnect the Web app, type a short prompt and verify that
+   the full answer arrives without audio.
+
+To restore speech, put back the previous setting and repeat the restart and
+reply check with a working speech endpoint. Confirm that you hear the reply.
+
 ## Browser and VAD
 
 `NEXT_PUBLIC_GATEWAY_WS_URL` defaults to `ws://localhost:8787`. Production pages served over HTTPS must use a `wss://` URL.
