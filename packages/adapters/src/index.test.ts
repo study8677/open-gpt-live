@@ -295,6 +295,50 @@ for (const [name, run] of [
   });
 }
 
+test.each([
+  { name: "implicit hosted", expectedUrl: "https://api.openai.com/v1", expectedModel: "gpt-transcribe" },
+  { name: "explicit hosted", baseUrl: "https://API.OPENAI.COM/v1/", expectedUrl: "https://API.OPENAI.COM/v1", expectedModel: "gpt-transcribe" },
+  { name: "STT-specific local endpoint", sttUrl: "http://speaches:8000/v1", expectedUrl: "http://speaches:8000/v1", expectedModel: "whisper-1" },
+  { name: "inherited custom endpoint", openAiUrl: "http://local.test/v1", expectedUrl: "http://local.test/v1", expectedModel: "whisper-1" },
+  { name: "hosted STT with custom LLM endpoint", sttUrl: "https://api.openai.com/v1", openAiUrl: "http://local.test/v1", expectedUrl: "https://api.openai.com/v1", expectedModel: "gpt-transcribe" },
+  { name: "configured endpoint overrides hosted environment", baseUrl: "http://local.test/v1", sttUrl: "https://api.openai.com/v1", expectedUrl: "http://local.test/v1", expectedModel: "whisper-1" },
+  { name: "explicit legacy hosted model", envModel: "whisper-1", expectedUrl: "https://api.openai.com/v1", expectedModel: "whisper-1" },
+  { name: "explicit local model", sttUrl: "http://speaches:8000/v1", envModel: "Systran/faster-whisper-small", expectedUrl: "http://speaches:8000/v1", expectedModel: "Systran/faster-whisper-small" },
+  { name: "configured model overrides environment", envModel: "whisper-1", model: "custom-model", expectedUrl: "https://api.openai.com/v1", expectedModel: "custom-model" }
+])("batch STT selects the model for $name", async ({
+  baseUrl, sttUrl, openAiUrl, envModel, model, expectedUrl, expectedModel
+}: {
+  baseUrl?: string;
+  sttUrl?: string;
+  openAiUrl?: string;
+  envModel?: string;
+  model?: string;
+  expectedUrl: string;
+  expectedModel: string;
+}) => {
+  vi.stubEnv("STT_BASE_URL", sttUrl ?? "");
+  vi.stubEnv("OPENAI_BASE_URL", openAiUrl ?? "");
+  vi.stubEnv("STT_MODEL", envModel ?? "");
+  const fetch = mockResponse(Response.json({
+    text: "Bonjour, pouvez-vous m'entendre ?",
+    languages: [{ code: "fr" }]
+  }));
+  const provider = new OpenAIWhisperProvider({ apiKey: "test-key", baseUrl, model });
+  assert.deepEqual(await provider.transcribe(input), {
+    text: "Bonjour, pouvez-vous m'entendre ?"
+  });
+  const [url, init] = fetch.mock.calls[0];
+  assert.equal(url, expectedUrl + "/audio/transcriptions");
+  assert.equal(init.method, "POST");
+  const request = new Request(url, init);
+  assert.equal(request.headers.get("authorization"), "Bearer test-key");
+  const form = await request.formData();
+  assert.equal(form.get("model"), expectedModel);
+  const file = form.get("file");
+  assert.ok(file instanceof File);
+  assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], [1, 2]);
+});
+
 test("STT multipart serializes the exact audio view, filename, model and generated boundary", async () => {
   const fetch = mockResponse(new Response(byteStream('{"text":"你好"}')));
   const provider = new OpenAIWhisperProvider({ ...config, model: "test-model" });
