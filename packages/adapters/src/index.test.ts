@@ -142,6 +142,87 @@ test("keyless self-hosted adapters omit Authorization and preserve OpenAI contra
   });
 });
 
+const messages = [{ role: "user" as const, content: "hello" }];
+
+async function readChat(llm: OpenAILLMProvider, signal?: AbortSignal): Promise<string[]> {
+  const deltas: string[] = [];
+  for await (const { delta } of llm.streamText(messages, { signal })) {
+    deltas.push(delta);
+  }
+  return deltas;
+}
+
+test("hosted chat streams Luna text deltas and forwards cancellation", async () => {
+  vi.stubEnv("OPENAI_BASE_URL", "https://API.OPENAI.COM/v1/");
+  vi.stubEnv("OPENAI_MODEL", "");
+  const controller = new AbortController();
+  const fetchChat = vi.fn(async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://API.OPENAI.COM/v1/chat/completions");
+    assert.equal(init.signal, controller.signal);
+    assert.deepEqual(JSON.parse(String(init.body)), {
+      model: "gpt-6-luna",
+      messages,
+      stream: true,
+      reasoning_effort: "none"
+    });
+    return new Response(
+      'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n' +
+      'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n' +
+      'data: {"choices":[{"delta":{"content":"!"}}]}\n\n' +
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
+      'data: [DONE]\n\n'
+    );
+  });
+  vi.stubGlobal("fetch", fetchChat);
+  const llm = new OpenAILLMProvider({ apiKey: "fixture" });
+  assert.deepEqual(await readChat(llm, controller.signal), ["Hi", "!"]);
+  assert.equal(fetchChat.mock.calls.length, 1);
+});
+
+test("chat preserves explicit models and compatible endpoints omit hosted options", async () => {
+  vi.stubEnv("OPENAI_BASE_URL", "https://api.openai.com/v1");
+  vi.stubEnv("OPENAI_API_KEY", "");
+  vi.stubEnv("OPENAI_MODEL", "environment-model");
+  const requests: unknown[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)));
+    return new Response(event("ok") + "\n\ndata: [DONE]\n\n");
+  });
+  const local = "http://ollama:11434/v1";
+  await readChat(new OpenAILLMProvider({ apiKey: "fixture" }));
+  await readChat(new OpenAILLMProvider({ apiKey: "fixture", model: "explicit-model" }));
+  await readChat(new OpenAILLMProvider({ baseUrl: local, model: "gpt-6-luna" }));
+  vi.stubEnv("OPENAI_MODEL", " ");
+  await readChat(new OpenAILLMProvider({ baseUrl: local }));
+  assert.deepEqual(requests, ["environment-model", "explicit-model", "gpt-6-luna", "gpt-4o-mini"]
+    .map(model => ({ model, messages, stream: true })));
+});
+
+test("a cancelled chat, HTTP error or malformed stream does not break the next turn", async () => {
+  vi.stubEnv("OPENAI_BASE_URL", "");
+  vi.stubEnv("OPENAI_MODEL", "");
+  const llm = new OpenAILLMProvider({ apiKey: "fixture" });
+  const controller = new AbortController();
+  const fetchChat = vi.fn()
+    .mockImplementationOnce((_url: string, init: RequestInit) => new Response(new ReadableStream({
+      start(stream) {
+        init.signal?.addEventListener("abort", () => stream.error(init.signal?.reason));
+        stream.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"first"}}]}\n\n'));
+      }
+    })))
+    .mockResolvedValueOnce(new Response("busy", { status: 429 }))
+    .mockResolvedValueOnce(new Response("data: {broken}\n\n"))
+    .mockResolvedValueOnce(new Response('data: {"choices":[{"delta":{"content":"next"}}]}\n\ndata: [DONE]\n\n'));
+  vi.stubGlobal("fetch", fetchChat);
+  const turn = llm.streamText(messages, { signal: controller.signal })[Symbol.asyncIterator]();
+  assert.deepEqual((await turn.next()).value, { delta: "first" });
+  controller.abort();
+  assert.equal((await turn.next()).done, true);
+  await assert.rejects(readChat(llm), { message: "OpenAI-compatible API error 429" });
+  await assert.rejects(readChat(llm), { message: "OpenAI-compatible API returned invalid SSE JSON" });
+  assert.deepEqual(await readChat(llm), ["next"]);
+});
+
 function stubEmptyProviderKeys(): void {
   vi.stubEnv("OPENAI_API_KEY", "");
   vi.stubEnv("STT_API_KEY", "");
